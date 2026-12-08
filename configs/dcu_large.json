@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "device": "cuda",
+  "backend": "nccl",
+  "world_size": 32,
+  "dtype": "float32",
+  "artifact_dir": "artifacts/test-results",
+  "cluster": {
+    "nodes": 4,
+    "controller_host": null,
+    "controller_interface": "eno1",
+    "controller_port": 29400,
+    "timeout_s": 600
+  },
+  "model": {
+    "vocab_size": 128,
+    "hidden_size": 64,
+    "num_layers": 4,
+    "num_heads": 4,
+    "sequence_length": 16,
+    "global_batch_size": 64,
+    "micro_batch_size": 2,
+    "seed": 42,
+    "dropout": 0.0,
+    "amsgrad": false,
+    "paper_path": null
+  },
+  "parallel": {
+    "dp_size": 8,
+    "pp_size": 4,
+    "stage_modules": [
+      ["embedding", "blocks.0"],
+      ["blocks.1"],
+      ["blocks.2"],
+      ["blocks.3", "final_norm", "lm_head"]
+    ],
+    "failure_rank": 8
+  },
+  "training": {
+    "steps": 3,
+    "resume_steps": 1,
+    "lr": 0.007,
+    "weight_decay": 0.125,
+    "timeout_s": 600
+  },
+  "planner": {
+    "r_dp": [6, 7, 8],
+    "r_pp": [3, 4],
+    "memory_capacity_bytes": 68719476736,
+    "max_precompute_failures": 1
+  },
+  "profile": {
+    "steps": 2,
+    "ema_alpha": 0.5,
+    "calibration_warmup": 1,
+    "calibration_iterations": 3,
+    "calibration_bootstrap_rounds": 2
+  }
+}

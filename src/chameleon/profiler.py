@@ -70,7 +70,8 @@ def device_identity(device) -> dict:
         properties = torch.cuda.get_device_properties(device)
         device_info.update(name=properties.name, total_memory_bytes=properties.total_memory,
                            capability=list(torch.cuda.get_device_capability(device)),
-                           cuda=torch.version.cuda)
+                           # ROCm/DCU reuses the torch.cuda API but reports its version as HIP.
+                           cuda=torch.version.cuda or torch.version.hip)
     elif device.type == "cpu":
         device_info.update(name=platform.processor() or platform.machine(), system=platform.system())
     else:

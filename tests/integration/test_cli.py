@@ -54,6 +54,53 @@ def test_tiny_configs_are_strict_and_describe_real_cpu_or_eight_gpu_runs():
         assert not Path(config["artifact_dir"]).is_absolute()
 
 
+@pytest.fixture
+def relative_config_dir():
+    """load_config only accepts paths relative to the working directory."""
+    root = Path("artifacts/test-results")
+    root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="cli-config-", dir=root) as directory:
+        yield Path(directory).relative_to(Path.cwd())
+
+
+def test_single_node_configs_default_to_no_cluster_and_keep_schema_one():
+    for name in ("configs/tiny_cpu.json", "configs/tiny_8gpu.json"):
+        config = load_config(name)
+        assert config["cluster"] is None and config["schema_version"] == 1
+        assert "cluster" not in json.loads(Path(name).read_text(encoding="utf-8"))
+
+
+def test_large_dcu_config_describes_a_real_multi_node_cuda_run():
+    config = load_config("configs/dcu_large.json")
+    cluster = config["cluster"]
+    assert (config["device"], config["backend"], config["dtype"]) == ("cuda", "nccl", "float32")
+    assert config["parallel"]["dp_size"] * config["parallel"]["pp_size"] == config["world_size"]
+    assert config["world_size"] == 32 and cluster["nodes"] == 4
+    assert cluster["controller_host"] is None and cluster["controller_interface"] == "eno1"
+    assert config["parallel"]["failure_rank"] < config["world_size"]
+    # Stages can never outnumber the model's modules, and every pipeline needs a sample.
+    assert config["parallel"]["pp_size"] <= config["model"].num_layers + 3
+    assert config["model"].global_batch_size >= config["parallel"]["dp_size"]
+
+
+@pytest.mark.parametrize("override,message", [
+    ({"device": "cpu", "backend": "gloo"}, "require device cuda"),
+    ({"cluster": {"nodes": 4}}, "invalid cluster fields"),
+    ({"cluster_patch": {"nodes": 0}}, "nodes"),
+    ({"cluster_patch": {"controller_interface": ""}}, "controller_interface"),
+    ({"cluster_patch": {"controller_host": 7}}, "controller_host"),
+    ({"cluster_patch": {"timeout_s": 0}}, "timeout_s"),
+])
+def test_reject_invalid_cluster_section(relative_config_dir, override, message):
+    payload = json.loads((ROOT / "configs" / "dcu_large.json").read_text(encoding="utf-8"))
+    payload.update({key: value for key, value in override.items() if key != "cluster_patch"})
+    payload["cluster"].update(override.get("cluster_patch", {}))
+    destination = relative_config_dir / "cluster.json"
+    destination.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        load_config(destination.as_posix())
+
+
 def test_recover_demo_requires_caller_supplied_d_before_execution(cli_workdir):
     config = _copy_config(cli_workdir, "cpu")
     result = _run_cli(cli_workdir, "recover-demo", "--config", config, "--profile", "profile.json")

@@ -18,8 +18,9 @@ from .transfer_calibration import run_transfer_calibration
 
 CONFIG_FIELDS = {
     "schema_version", "device", "backend", "world_size", "dtype", "artifact_dir",
-    "model", "parallel", "training", "planner", "profile",
+    "model", "parallel", "training", "planner", "profile", "cluster",
 }
+CLUSTER_FIELDS = ("nodes", "controller_host", "controller_interface", "controller_port", "timeout_s")
 
 
 def _relative_path(value, name):
@@ -39,6 +40,8 @@ def load_config(path: str) -> dict:
     """Load the strict versioned CLI configuration without changing the environment."""
     source = _relative_path(path, "config")
     payload = json.loads(source.read_text(encoding="utf-8"))
+    # Single-node configurations omit "cluster" entirely and keep schema version 1.
+    payload.setdefault("cluster", None)
     require_exact_fields(payload, CONFIG_FIELDS, "config")
     if type(payload["schema_version"]) is not int or payload["schema_version"] != 1:
         raise ValueError("unsupported CLI config schema version")
@@ -99,6 +102,19 @@ def load_config(path: str) -> dict:
     _integer("calibration_warmup", profiling["calibration_warmup"], 0)
     _integer("calibration_iterations", profiling["calibration_iterations"])
     _integer("calibration_bootstrap_rounds", profiling["calibration_bootstrap_rounds"])
+
+    cluster = payload["cluster"]
+    if cluster is not None:
+        require_exact_fields(cluster, CLUSTER_FIELDS, "cluster")
+        _integer("nodes", cluster["nodes"])
+        _integer("controller_port", cluster["controller_port"])
+        _number("cluster timeout_s", cluster["timeout_s"], positive=True)
+        if not isinstance(cluster["controller_interface"], str) or not cluster["controller_interface"]:
+            raise ValueError("controller_interface must be a nonempty interface name")
+        if cluster["controller_host"] is not None and not isinstance(cluster["controller_host"], str):
+            raise ValueError("controller_host must be an address string or null")
+        if payload["device"] != "cuda":
+            raise ValueError("multi-node cluster runs require device cuda")
     return dict(payload, model=model)
 
 
@@ -119,7 +135,7 @@ def _topology(config):
     return SymmetricTopology(state, model, config["parallel"]["stage_modules"])
 
 
-def _runtime(config):
+def _runtime(config, launcher=None):
     training = config["training"]
     return DistributedRuntime(
         _topology(config),
@@ -129,7 +145,28 @@ def _runtime(config):
         artifact_dir=config["artifact_dir"],
         lr=training["lr"],
         weight_decay=training["weight_decay"],
+        launcher=launcher,
     )
+
+
+def _launcher(config):
+    """Register one agent per node before any topology is validated against local cards."""
+    cluster = config["cluster"]
+    if cluster is None:
+        return None
+    from .cluster import ClusterLauncher
+
+    launcher = ClusterLauncher(cluster["nodes"], host=cluster["controller_host"],
+                               interface=cluster["controller_interface"],
+                               port=cluster["controller_port"],
+                               artifact_dir=config["artifact_dir"],
+                               timeout_s=cluster["timeout_s"])
+    try:
+        return launcher.start()
+    except BaseException:
+        # A half-started launcher would leave its socket bound and its authkey on disk.
+        launcher.close()
+        raise
 
 
 def _jsonable(value):
@@ -160,6 +197,7 @@ def _base_report(command, config):
     return {
         "schema_version": 1,
         "command": command,
+        "cluster": config["cluster"],
         "status": "passed",
         "environment": environment_report(),
         "device": config["device"],
@@ -225,9 +263,9 @@ def profile_command(config, output):
     return report
 
 
-def train_command(config, steps):
+def train_command(config, steps, launcher=None):
     _integer("steps", steps)
-    runtime = _runtime(config)
+    runtime = _runtime(config, launcher)
     inspected = []
     with runtime:
         results = [runtime.train_step() for _ in range(steps)]
@@ -255,7 +293,7 @@ def _load_matching_profile(config, path):
     return profile, expected_identity
 
 
-def recover_demo_command(config, profile_path, duration):
+def recover_demo_command(config, profile_path, duration, launcher=None):
     from .decision_center import DecisionCenter
 
     _finite("inter_fault_duration_s", duration, positive=True)
@@ -270,7 +308,7 @@ def recover_demo_command(config, profile_path, duration):
         memory_capacity_bytes=planner["memory_capacity_bytes"],
         plan_cache=cache,
     )
-    runtime = _runtime(config)
+    runtime = _runtime(config, launcher)
     failure = decision = recovery = None
     before, results = [], []
     killed = {}
@@ -359,15 +397,24 @@ def main(argv=None):
     arguments = build_parser().parse_args(argv)
     output = arguments.report if arguments.command == "profile" else arguments.output
     config = None
+    launcher = None
     try:
         config = load_config(arguments.config)
         if arguments.command == "profile":
             report = profile_command(config, arguments.output)
-        elif arguments.command == "train":
-            steps = config["training"]["steps"] if arguments.steps is None else arguments.steps
-            report = train_command(config, steps)
         else:
-            report = recover_demo_command(config, arguments.profile, arguments.inter_fault_duration_s)
+            launcher = _launcher(config)
+            try:
+                if arguments.command == "train":
+                    steps = config["training"]["steps"] if arguments.steps is None else arguments.steps
+                    report = train_command(config, steps, launcher)
+                else:
+                    report = recover_demo_command(config, arguments.profile,
+                                                  arguments.inter_fault_duration_s, launcher)
+            finally:
+                # Agents must be told to exit, otherwise their srun tasks never return.
+                if launcher is not None:
+                    launcher.close()
     except Exception as error:
         report = _failure_report(arguments.command, config, error)
         _write_json(output, report)

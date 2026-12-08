@@ -6,6 +6,12 @@ import pytest
 from chameleon.environment import EXPECTED_PACKAGES, run_spawn_smoke, validate_container, validate_device
 
 
+@pytest.fixture(autouse=True)
+def require_container_check(monkeypatch):
+    """These contract tests must exercise the real check even when the DCU switch is exported."""
+    monkeypatch.delenv("CHAMELEON_SKIP_CONTAINER_CHECK", raising=False)
+
+
 @pytest.mark.parametrize("device,size", [("gpu", 2), ("cpu", 0), ("cpu", True)])
 def test_invalid_device_contract(device, size):
     with pytest.raises(ValueError):
@@ -150,3 +156,38 @@ def test_absent_nccl_allows_cpu_and_rejects_cuda(torch_module, monkeypatch):
     assert validate_device("cpu", 2) == "gloo"
     with pytest.raises(RuntimeError, match="CUDA mode requires real NCCL"):
         validate_device("cuda", 2)
+
+
+@pytest.mark.parametrize("value,skipped", [("1", True), ("0", False), ("true", False)])
+def test_container_check_switch_only_honours_one(monkeypatch, value, skipped):
+    from chameleon.environment import container_check_skipped
+
+    monkeypatch.setenv("CHAMELEON_SKIP_CONTAINER_CHECK", value)
+    report = container_metadata()
+    report["system"] = "Windows"
+    assert container_check_skipped() is skipped
+    if skipped:
+        assert validate_container(report) is None
+    else:
+        with pytest.raises(RuntimeError, match="contract mismatch"):
+            validate_container(report)
+
+
+@pytest.mark.parametrize("local,ok", [(None, False), (8, True), (2, True)])
+def test_local_world_size_limits_the_required_card_count(torch_module, monkeypatch, local, ok):
+    torch = torch_module
+    monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
+    monkeypatch.setattr(torch.distributed, "is_nccl_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 8)
+    if ok:
+        assert validate_device("cuda", 32, local_world_size=local) == "nccl"
+    else:
+        with pytest.raises(RuntimeError, match="CUDA requires 32 real visible GPUs"):
+            validate_device("cuda", 32, local_world_size=local)
+
+
+@pytest.mark.parametrize("local", [0, 33, 2.0, True])
+def test_reject_invalid_local_world_size(local):
+    with pytest.raises(ValueError, match="local_world_size"):
+        validate_device("cuda", 32, local_world_size=local)

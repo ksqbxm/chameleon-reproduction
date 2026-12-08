@@ -43,6 +43,8 @@ def matrix(device):
         _stage("unit", 1 if device == "cuda" else None, "tests/unit"),
         _stage("single-process-integration", 1, *SINGLE_PROCESS),
         _stage("environment", 2, "tests/integration/test_environment.py"),
+        # The relayed multi-node control path is CPU/Gloo on both runners; see the test module.
+        _stage("cluster-launcher", None, "tests/distributed/test_cluster_launcher.py"),
         _stage("transfer-calibration", 2, "tests/distributed/test_transfer_calibration.py"),
         _stage("symmetric-runtime", 4, "tests/integration/test_runtime_profile.py",
                "tests/distributed/test_symmetric_training.py"),

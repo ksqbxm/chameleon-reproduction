@@ -556,8 +556,23 @@ def _create_training_groups(topology, rank, backend, device, dtype, timeout, gro
     return pp_group, owner_groups, specifications, p2p_warmup
 
 
-def _runtime_worker(topology, rank, device_kind, backend, dtype_name, rendezvous_file,
-                    timeout_s, connection, origin, lr, weight_decay, behavior, directory, capture_state):
+def _make_store(spec, world_size, timeout):
+    """A plain path keeps the single-node FileStore; a tuple reaches the controller's TCPStore."""
+    import torch.distributed as dist
+
+    if isinstance(spec, str):
+        return dist.FileStore(spec, world_size)
+    kind, host, port, prefix = spec
+    if kind != "tcp":
+        raise ValueError("unsupported rendezvous store specification")
+    from .cluster import tcp_store
+
+    return dist.PrefixStore(prefix, tcp_store(host, port, is_master=False, timeout=timeout))
+
+
+def _runtime_worker(topology, rank, device_kind, backend, dtype_name, store_spec,
+                    timeout_s, connection, origin, lr, weight_decay, behavior, directory,
+                    capture_state, device_index=None):
     import torch
     import torch.distributed as dist
     from .model import PipelineStage, build_initial_model, _to_initial_device
@@ -568,14 +583,19 @@ def _runtime_worker(topology, rank, device_kind, backend, dtype_name, rendezvous
     identity = topology.ranks[rank]
     try:
         torch.set_num_threads(1)
+        index = rank if device_index is None else device_index
         if device_kind == "cuda":
-            torch.cuda.set_device(rank)
-        device = torch.device(f"cuda:{rank}" if device_kind == "cuda" else "cpu")
+            torch.cuda.set_device(index)
+        device = torch.device("cuda", index) if device_kind == "cuda" else torch.device("cpu")
         dtype = getattr(torch, dtype_name)
         timeout = timedelta(seconds=timeout_s)
-        dist.init_process_group(backend, store=dist.FileStore(rendezvous_file, len(topology.ranks)),
+        # Binding device_id makes torch create subgroups with ncclCommSplit, which RCCL 2.22
+        # does not support; the switch keeps new_group on the full bootstrap path.
+        eager_device_id = (device if device_kind == "cuda"
+                           and os.environ.get("CHAMELEON_NCCL_NO_SPLIT") != "1" else None)
+        dist.init_process_group(backend, store=_make_store(store_spec, len(topology.ranks), timeout),
                                 rank=rank, world_size=len(topology.ranks), timeout=timeout,
-                                device_id=device if device_kind == "cuda" else None)
+                                device_id=eager_device_id)
         pp_group, owner_groups, specifications, p2p_warmup = _create_training_groups(
             topology, rank, backend, device, dtype, timeout, groups)
         owners = topology.module_owners
@@ -625,13 +645,13 @@ def _runtime_worker(topology, rank, device_kind, backend, dtype_name, rendezvous
                     dist.destroy_process_group(group)
                 groups.clear()
                 dist.destroy_process_group()
-                dist.init_process_group(backend, store=dist.FileStore(store_path, len(target.ranks)),
+                dist.init_process_group(backend, store=_make_store(store_path, len(target.ranks), timeout),
                                         rank=new_identity.rank, world_size=len(target.ranks), timeout=timeout,
-                                        device_id=device if device_kind == "cuda" else None)
+                                        device_id=eager_device_id)
                 dist.barrier()
                 _write_reply(connection, directory, old_rank, "joined", old_identity,
                              step_id=committed.committed_global_step, pid=os.getpid(),
-                             new_worker=asdict(new_identity), device=str(device), store=store_path)
+                             new_worker=asdict(new_identity), device=str(device), store=str(store_path))
                 if connection.recv_bytes(maxlength=7) != b"move":
                     raise RuntimeError("recovery requires survivor group ACKs before migration")
                 if manifest is not None:
@@ -750,7 +770,7 @@ class DistributedRuntime:
 
     def __init__(self, topology: SymmetricTopology | DynamicTopology | ReroutingTopology, *, device="cpu", dtype="float64",
                  timeout_s=120, artifact_dir="artifacts/test-results", capture_state=False,
-                 lr=1e-3, weight_decay=.01, behavior="normal"):
+                 lr=1e-3, weight_decay=.01, behavior="normal", launcher=None):
         _finite("timeout_s", timeout_s, positive=True)
         _finite("lr", lr, positive=True)
         _finite("weight_decay", weight_decay)
@@ -763,7 +783,11 @@ class DistributedRuntime:
         if topology.state.committed_global_step != 0:
             raise ValueError("initial runtime cannot initialize already committed training state")
         self.topology, self.device, self.dtype = topology, device, dtype
-        self.backend = validate_device(device, len(topology.ranks))
+        self.launcher = launcher
+        # A multi-node run only needs this node's own cards, not the whole world size.
+        self.backend = (validate_device(device, len(topology.ranks)) if launcher is None else
+                        validate_device(device, len(topology.ranks),
+                                        local_world_size=launcher.local_world_size(len(topology.ranks))))
         self.timeout_s, self.capture_state = timeout_s, capture_state
         self.lr, self.weight_decay, self.behavior = lr, weight_decay, behavior
         self.root = Path(artifact_dir)
@@ -837,20 +861,33 @@ class DistributedRuntime:
             self.root.mkdir(parents=True, exist_ok=True)
             self._directory = tempfile.TemporaryDirectory(prefix="runtime-", dir=self.root)
             self.directory = Path(self._directory.name)
-            self.rendezvous_file = self.directory / "store"
-            self._stores.append(self.rendezvous_file)
-            context = mp.get_context("spawn")
-            for rank in range(len(self.topology.ranks)):
-                parent, child = context.Pipe()
-                self.connections.append(parent)
-                process = context.Process(target=_runtime_worker, args=(self.topology, rank, self.device,
-                    self.backend, self.dtype, str(self.rendezvous_file), self.timeout_s, child, self.origin,
-                    self.lr, self.weight_decay, self.behavior, str(self.directory), self.capture_state))
-                try:
-                    process.start()
-                    self.processes.append(process)
-                finally:
-                    child.close()
+            if self.launcher is None:
+                self.rendezvous_file = self.directory / "store"
+                self._stores.append(self.rendezvous_file)
+                context = mp.get_context("spawn")
+                for rank in range(len(self.topology.ranks)):
+                    parent, child = context.Pipe()
+                    self.connections.append(parent)
+                    process = context.Process(target=_runtime_worker, args=(self.topology, rank, self.device,
+                        self.backend, self.dtype, str(self.rendezvous_file), self.timeout_s, child, self.origin,
+                        self.lr, self.weight_decay, self.behavior, str(self.directory), self.capture_state))
+                    try:
+                        process.start()
+                        self.processes.append(process)
+                    finally:
+                        child.close()
+            else:
+                self.rendezvous_file = None
+                connections, processes = self.launcher.spawn(dict(
+                    topology=self.topology, device_kind=self.device, backend=self.backend,
+                    dtype_name=self.dtype,
+                    store_spec=self.launcher.store_spec(f"generation-{self.topology.state.generation}"),
+                    timeout_s=self.timeout_s, origin=self.origin, lr=self.lr,
+                    weight_decay=self.weight_decay, behavior=self.behavior,
+                    directory=str(self.directory), capture_state=self.capture_state),
+                    len(self.topology.ranks))
+                self.connections.extend(connections)
+                self.processes.extend(processes)
             self.ready = self._collect("ready", self.origin + self.timeout_s)
             if (len({row["pid"] for row in self.ready}) != len(self.topology.ranks)
                     or any(row["pid"] != process.pid for row, process in zip(self.ready, self.processes))):
@@ -1057,12 +1094,16 @@ class DistributedRuntime:
             else:
                 raise ValueError("selected execution requires a manifest or rerouting plan")
             self._check_deadline("recovery preflight", deadline)
-            store = self.directory / f"store-generation-{new_state.generation}"
-            self._stores.append(store)
+            if self.launcher is None:
+                store = self.directory / f"store-generation-{new_state.generation}"
+                self._stores.append(store)
+                store_spec = str(store)
+            else:
+                store_spec = self.launcher.store_spec(f"generation-{new_state.generation}")
             began = time.monotonic()
             for rank in ranks:
                 self.connections[rank].send_bytes(b"recover")
-                self.connections[rank].send((target, manifest, str(store)))
+                self.connections[rank].send((target, manifest, store_spec))
             joined = self._collect("joined", deadline, ranks=ranks)
             for row in joined:
                 if (row["pid"] != self.processes[row["worker"].rank].pid
@@ -1164,17 +1205,29 @@ class DistributedRuntime:
             close_processes(self.processes + self._retired)
             self._directory.cleanup()
         owned_pids = {worker["pid"] for worker in workers}
-        leaked = sorted(set(child_process_leaks(self._child_baseline, owned_pids=owned_pids))
-                        | {worker["pid"] for worker in workers if worker["alive"]})
+        nodes = None
+        if self.launcher is not None:
+            try:
+                nodes = self.launcher.audit()
+            except (OSError, EOFError, RuntimeError, TimeoutError) as exc:
+                # A node that cannot report is itself a cleanup failure, not a silent pass.
+                nodes = [{"node": None, "workers": {}, "leaked_pids": [], "error": str(exc)}]
+                error = error or f"cluster node audit failed: {exc}"
+        local = (child_process_leaks(self._child_baseline, owned_pids=owned_pids) if nodes is None
+                 else [pid for node in nodes for pid in node["leaked_pids"]])
+        leaked = sorted(set(local) | {worker["pid"] for worker in workers if worker["alive"]})
         self.audit = {"workers": workers, "leaked_pids": leaked,
-                      "rendezvous_backend": "FileStore", "rendezvous_port": None,
-                      "rendezvous_file": str(self.rendezvous_file),
-                      "rendezvous_file_removed": not self.rendezvous_file.exists(),
+                      "rendezvous_backend": "FileStore" if nodes is None else "TCPStore",
+                      "rendezvous_port": None if nodes is None else self.launcher.store_port,
+                      "rendezvous_file": None if self.rendezvous_file is None else str(self.rendezvous_file),
+                      "rendezvous_file_removed": (self.rendezvous_file is None
+                                                  or not self.rendezvous_file.exists()),
                       "rendezvous_files": [dict(path=str(path), removed=not path.exists()) for path in self._stores],
                       "rendezvous_dir": str(self.directory), "rendezvous_removed": not self.directory.exists(),
                       "committed_global_step": self.state.committed_global_step, "error": error,
-                      "device": self.device, "backend": self.backend}
-        self.audit["clean"] = not leaked and not self.directory.exists()
+                      "device": self.device, "backend": self.backend, "nodes": nodes}
+        self.audit["clean"] = (not leaked and not self.directory.exists()
+                               and not any("error" in node for node in nodes or ()))
         if not self.audit["clean"]:
             error = self.audit["error"] = f"runtime resource cleanup failed; original error: {error}"
             close_failed = True

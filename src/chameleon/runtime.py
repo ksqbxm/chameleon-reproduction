@@ -590,9 +590,8 @@ def _runtime_worker(topology, rank, device_kind, backend, dtype_name, store_spec
         dtype = getattr(torch, dtype_name)
         timeout = timedelta(seconds=timeout_s)
         # Binding device_id makes torch create subgroups with ncclCommSplit, which RCCL 2.22
-        # does not support; the switch keeps new_group on the full bootstrap path.
-        eager_device_id = (device if device_kind == "cuda"
-                           and os.environ.get("CHAMELEON_NCCL_NO_SPLIT") != "1" else None)
+        # does not support; on ROCm new_group stays on the full bootstrap path.
+        eager_device_id = device if device_kind == "cuda" and torch.version.hip is None else None
         dist.init_process_group(backend, store=_make_store(store_spec, len(topology.ranks), timeout),
                                 rank=rank, world_size=len(topology.ranks), timeout=timeout,
                                 device_id=eager_device_id)
@@ -784,10 +783,8 @@ class DistributedRuntime:
             raise ValueError("initial runtime cannot initialize already committed training state")
         self.topology, self.device, self.dtype = topology, device, dtype
         self.launcher = launcher
-        # A multi-node run only needs this node's own cards, not the whole world size.
-        self.backend = (validate_device(device, len(topology.ranks)) if launcher is None else
-                        validate_device(device, len(topology.ranks),
-                                        local_world_size=launcher.local_world_size(len(topology.ranks))))
+        # The controller runs no worker in a cluster; placement() checks each node's cards.
+        self.backend = validate_device(device, len(topology.ranks) if launcher is None else 1)
         self.timeout_s, self.capture_state = timeout_s, capture_state
         self.lr, self.weight_decay, self.behavior = lr, weight_decay, behavior
         self.root = Path(artifact_dir)
@@ -889,7 +886,9 @@ class DistributedRuntime:
                 self.connections.extend(connections)
                 self.processes.extend(processes)
             self.ready = self._collect("ready", self.origin + self.timeout_s)
-            if (len({row["pid"] for row in self.ready}) != len(self.topology.ranks)
+            # Containers on different nodes have their own PID namespaces, so a process is (node, pid).
+            if (len({(getattr(process, "node", None), row["pid"])
+                     for row, process in zip(self.ready, self.processes)}) != len(self.topology.ranks)
                     or any(row["pid"] != process.pid for row, process in zip(self.ready, self.processes))):
                 raise RuntimeError("runtime workers must have distinct real PIDs")
             return self
@@ -1213,9 +1212,9 @@ class DistributedRuntime:
                 # A node that cannot report is itself a cleanup failure, not a silent pass.
                 nodes = [{"node": None, "workers": {}, "leaked_pids": [], "error": str(exc)}]
                 error = error or f"cluster node audit failed: {exc}"
-        local = (child_process_leaks(self._child_baseline, owned_pids=owned_pids) if nodes is None
-                 else [pid for node in nodes for pid in node["leaked_pids"]])
-        leaked = sorted(set(local) | {worker["pid"] for worker in workers if worker["alive"]})
+        leaked = sorted(set(child_process_leaks(self._child_baseline, owned_pids=owned_pids))
+                        | {pid for node in nodes or () for pid in node["leaked_pids"]}
+                        | {worker["pid"] for worker in workers if worker["alive"]})
         self.audit = {"workers": workers, "leaked_pids": leaked,
                       "rendezvous_backend": "FileStore" if nodes is None else "TCPStore",
                       "rendezvous_port": None if nodes is None else self.launcher.store_port,

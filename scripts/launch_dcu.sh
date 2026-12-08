@@ -89,7 +89,8 @@ fi
 echo "launch_dcu.sh: controller $HEAD_IP:$PORT on $NODE0, $NODES agents on $NODELIST" >&2
 
 # memlock=-1 and --privileged are required for RDMA registration and /dev/kfd access.
-DOCKER_OPTS=(run --rm --network=host --ipc=host --privileged
+# --init: python as PID 1 would ignore SIGTERM and never reap orphans, so containers outlive srun.
+DOCKER_OPTS=(run --rm --init --network=host --ipc=host --privileged
     --shm-size=64G --ulimit memlock=-1:-1
     --group-add video --group-add render
     --device=/dev/kfd --device=/dev/mkfd --device=/dev/dri
@@ -105,7 +106,6 @@ ENV_OPTS=(
     -e UCX_IB_NUM_PATHS=1
     -e HSA_FORCE_FINE_GRAIN_PCIE=1
     -e CHAMELEON_SKIP_CONTAINER_CHECK=1
-    -e CHAMELEON_NCCL_NO_SPLIT=1
     -e CHAMELEON_CONTROLLER_HOST="$HEAD_IP"
     -e PYTHONPATH="$PWD/src")
 
@@ -124,5 +124,7 @@ srun "${SRUN_OPTS[@]}" -N1 -n1 -w "$NODE0" \
 STATUS=$?
 set -e
 
+# A controller that failed before shutting the agents down would leave them waiting until timeout.
+[ "$STATUS" -eq 0 ] || kill "$AGENTS" 2>/dev/null || true
 wait "$AGENTS" || true
 exit "$STATUS"

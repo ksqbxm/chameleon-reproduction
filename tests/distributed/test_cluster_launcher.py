@@ -69,8 +69,6 @@ def cluster():
 def test_registration_places_ranks_on_both_nodes(cluster):
     assert [agent.devices for agent in cluster.agents] == [2, 2]
     assert cluster.placement(4) == [(0, 0), (0, 1), (1, 0), (1, 1)]
-    assert cluster.local_world_size(4) == 2
-    assert cluster.local_world_size(3) == 2
     with pytest.raises(RuntimeError, match="cluster has 4 devices for 5 ranks"):
         cluster.placement(5)
     assert cluster.store_spec("generation-7") == ("tcp", "127.0.0.1", cluster.store_port,
@@ -126,10 +124,48 @@ def test_remote_process_reports_a_real_kill_and_audits_it(cluster):
             victim.join(30)
             assert not victim.is_alive()
             assert victim.exitcode not in (None, 0)
-            # The relay must close, so the controller sees the dead worker instead of hanging.
+            # The relay must close by itself, so the controller sees EOF before sending anything;
+            # otherwise a crash mid-step is only noticed at the deadline.
+            assert runtime.connections[1].poll(10)
+            with pytest.raises(EOFError):
+                runtime.connections[1].recv_bytes()
             runtime.train_step()
     assert runtime.audit["workers"][1]["exitcode"] == victim.exitcode
     assert not runtime.audit["leaked_pids"]
+
+
+def test_launcher_survives_a_peer_with_a_stale_authkey():
+    """A crashed run can leave its authkey behind; an agent still using it must not kill start()."""
+    from multiprocessing import AuthenticationError
+    from multiprocessing.connection import Client
+    import threading
+    from chameleon.cluster import AUTHKEY_FILE, probe_name
+    from chameleon.process_control import write_json_atomic
+
+    port, store_port = reserve_tcp_ports(2)
+    launcher = ClusterLauncher(1, host="127.0.0.1", port=port, store_port=store_port,
+                               artifact_dir=ARTIFACT_DIR, timeout_s=30)
+    started = {}
+    thread = threading.Thread(target=lambda: started.update(launcher=launcher.start()))
+    thread.start()
+    agent = None
+    try:
+        with pytest.raises(AuthenticationError):
+            Client(("127.0.0.1", port), authkey=b"stale authkey from a crashed run")
+        key = bytes.fromhex(Path(ARTIFACT_DIR, AUTHKEY_FILE).read_text(encoding="ascii"))
+        write_json_atomic(Path(ARTIFACT_DIR, probe_name("fake-node", 1)), {})
+        agent = Client(("127.0.0.1", port), authkey=key)
+        agent.send({"role": "agent", "host": "fake-node", "pid": 1, "devices": 1})
+        thread.join(30)
+        assert started["launcher"] is launcher
+        assert [registered.host for registered in launcher.agents] == ["fake-node"]
+    finally:
+        if agent is not None:
+            agent.close()
+        thread.join(30)
+        launcher.close()
+    assert not Path(ARTIFACT_DIR, AUTHKEY_FILE).exists()
+    assert not Path(ARTIFACT_DIR, probe_name("fake-node", 1)).exists()
 
 
 def _cpu_profile(config):

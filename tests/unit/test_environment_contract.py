@@ -172,22 +172,3 @@ def test_container_check_switch_only_honours_one(monkeypatch, value, skipped):
         with pytest.raises(RuntimeError, match="contract mismatch"):
             validate_container(report)
 
-
-@pytest.mark.parametrize("local,ok", [(None, False), (8, True), (2, True)])
-def test_local_world_size_limits_the_required_card_count(torch_module, monkeypatch, local, ok):
-    torch = torch_module
-    monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
-    monkeypatch.setattr(torch.distributed, "is_nccl_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: 8)
-    if ok:
-        assert validate_device("cuda", 32, local_world_size=local) == "nccl"
-    else:
-        with pytest.raises(RuntimeError, match="CUDA requires 32 real visible GPUs"):
-            validate_device("cuda", 32, local_world_size=local)
-
-
-@pytest.mark.parametrize("local", [0, 33, 2.0, True])
-def test_reject_invalid_local_world_size(local):
-    with pytest.raises(ValueError, match="local_world_size"):
-        validate_device("cuda", 32, local_world_size=local)

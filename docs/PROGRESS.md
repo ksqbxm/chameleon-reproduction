@@ -1195,26 +1195,29 @@ python scripts/run_gpu_e2e.py --world-size 8 --backend nccl
 
 原有 GPU 路径的三个硬约束及处理：
 
-- `environment.py:validate_container()` 硬编码 NGC 容器（Ubuntu 24.04 / `/usr/bin/python` / cwd `/workspace` / torch `2.8.0a0+5228986` / `cuda 12.9` / `nccl 2.27.3` / 恰好 8 GPU / 固定包版本）。新增 `CHAMELEON_SKIP_CONTAINER_CHECK=1` 时直接返回；`environment_report()` 增加 `container_check_skipped` 与 `hip` 字段，使"跳过固定容器契约"进入每一份报告而不是静默通过。RCCL 版本探测与 `freedesktop_os_release()` 各加 try/except。
+- `environment.py:validate_container()` 硬编码 NGC 容器（Ubuntu 24.04 / `/usr/bin/python` / cwd `/workspace` / torch `2.8.0a0+5228986` / `cuda 12.9` / `nccl 2.27.3` / 恰好 8 GPU / 固定包版本）。新增 `CHAMELEON_SKIP_CONTAINER_CHECK=1` 时直接返回；`environment_report()` 增加 `container_check_skipped` 与 `hip` 字段，使"跳过固定容器契约"进入每一份报告而不是静默通过。
 - `profiler.py:device_identity()` 把 `torch.version.cuda` 写入 profile identity，而 DCU 上该值为 `None`、`torch.version.hip` 才有值，`validate_device_identity` 要求非空字符串。改为 `torch.version.cuda or torch.version.hip`，不动 `SCHEMA_VERSION = 3`，已有 profile 文件不失效，跨平台误用仍被 `expected_identity` 比对挡住。
-- 只能单节点：控制器本地 `mp.spawn` + `Pipe`、`cuda:{rank}`、`device_count() >= world_size`。新增 `src/chameleon/cluster.py` 作为启动层；`_runtime_worker` 增加 `device_index`（默认 `rank`，单节点行为不变）；`validate_device` 增加 `local_world_size`（仅 cluster 模式传入）。
+- 只能单节点：控制器本地 `mp.spawn` + `Pipe`、`cuda:{rank}`、`device_count() >= world_size`。新增 `src/chameleon/cluster.py` 作为启动层；`_runtime_worker` 增加 `device_index`（默认 `rank`，单节点行为不变）。cluster 模式下控制器不跑 worker，只用 `validate_device(device, 1)` 确认 backend；每节点卡数由 `ClusterLauncher.placement()` 按各 agent 上报的 `devices` 检查。
 
 ### 多节点启动层设计
 
-- `python -m chameleon.cluster --controller <ip:port>`：每节点一个 agent，用现有 `mp.get_context("spawn")` + `mp.Pipe()` 启动本节点 worker（**worker 代码未改**），并为每个 rank 起一对中继线程在本地 pipe 与到控制器的 TCP `Connection` 之间**按帧转发**（`recv_bytes()` → `send_bytes()`）。帧边界保留，所以控制器端照旧可选 `recv_bytes()` 或 `recv()`，恢复时 `(target, manifest, store_spec)` 的 pickle 帧透明通过。任一方向断开即关闭两端，把被杀 worker 的 EOF 传到控制器。
+- `python -m chameleon.cluster --controller <ip:port>`：每节点一个 agent，用现有 `mp.get_context("spawn")` + `mp.Pipe()` 启动本节点 worker（**worker 代码未改**），并为每个 rank 起**一个**中继线程，用 `multiprocessing.connection.wait([pipe, remote])` 在本地 pipe 与到控制器的 TCP `Connection` 之间**按帧转发**（`recv_bytes()` → `send_bytes()`）。帧边界保留，所以控制器端照旧可选 `recv_bytes()` 或 `recv()`，恢复时 `(target, manifest, store_spec)` 的 pickle 帧透明通过。任一端 EOF 时由同一线程关闭两端，把被杀 worker 的 EOF 立即传到控制器（必须单线程：Linux 上关闭一个正被另一线程阻塞读取的 socket 不会发 FIN）。
+- 每节点容器有独立 PID 命名空间，跨节点 PID 会重复，所以进程身份是 `(node, pid)`：`RemoteProcess.node` 记录 agent 主机名，`__enter__` 的"PID 互异"检查按 `(node, pid)` 做。
+- 控制器先 bind 再写 `cluster.authkey`；`_accept` 丢弃握手失败的对端（例如拿着上次崩溃残留 authkey 的 agent，agent 会重读 key 重连）而不是让 `start()` 失败。agent 请求超时即关闭该通道，避免迟到的应答被下一个请求误收。
 - `RemoteProcess` 只实现实际被用到的 `pid`/`exitcode`/`is_alive`/`join`/`kill`/`terminate`/`close`，因此 `process_control.py` 的全部进程审计函数、`conftest._kill_workers`、`cli.recover_demo_command` 的 kill 流程零改动复用。`probe` 一次请求覆盖本节点全部 rank 并有 20 ms TTL，避免 `wait_processes` 的 20 ms 轮询退化成每进程一次 RPC。
 - rendezvous 不用共享文件系统上的 `FileStore`（大规模易锁死），cluster 模式改为控制器节点持有的 `dist.TCPStore` + 每代一个 `PrefixStore` 前缀；恢复换代只换前缀，不新开端口、不碰文件系统。`_make_store` 以参数类型分派：字符串路径 → `FileStore`（单节点原样），元组 → TCPStore。部分 PyTorch 构建缺 libuv，`tcp_store()` 会回落到 `use_libuv=False`。
 - agent 注册前在 `artifact_dir` 写探针文件，控制器核验能看到每个已注册节点的探针；看不到就立即报错，而不是让 `_write_reply` 的 JSON 回复在训练中途超时。**工作目录仍必须位于跨节点共享文件系统**：worker 回复与 `capture_state` 的 `.pt` 是既有协议的文件通道。
-- `close()` 的泄漏证据在 cluster 模式下来自各 agent 的 `mp.active_children()` 汇总；`audit` 增加 `nodes` 字段，`rendezvous_backend` 记 `TCPStore`、`rendezvous_port` 记真实端口、`rendezvous_files` 为空；单节点审计字段完全不变。agent 审计失败本身计为 cleanup 失败，不静默放过。
+- `close()` 的泄漏证据为控制器本地 `mp.active_children()` 与各 agent 汇总的并集；`audit` 增加 `nodes` 字段，`rendezvous_backend` 记 `TCPStore`、`rendezvous_port` 记真实端口、`rendezvous_files` 为空；单节点审计字段完全不变。agent 审计失败本身计为 cleanup 失败，不静默放过。
 
 ### RCCL comm split 核查
 
-仓库中**没有** `split_group`，唯一的组创建是 `runtime.py:536 dist.new_group(...)`，恢复复用同一个 `_create_training_groups`，不需要替换 API。但 `init_process_group(..., device_id=device)` 会让 PyTorch 对默认组做 eager 初始化，之后 `new_group` 内部走 `ncclCommSplit`，RCCL 2.22 上不可靠。新增 `CHAMELEON_NCCL_NO_SPLIT=1` 时传 `device_id=None`，让 `new_group` 回到完整 bootstrap 路径；初始与恢复两个调用点都已处理，`scripts/launch_dcu.sh` 默认导出。
+仓库中**没有** `split_group`，唯一的组创建是 `runtime.py:536 dist.new_group(...)`，恢复复用同一个 `_create_training_groups`，不需要替换 API。但 `init_process_group(..., device_id=device)` 会让 PyTorch 对默认组做 eager 初始化，之后 `new_group` 内部走 `ncclCommSplit`，RCCL 2.22 上不可靠。ROCm 构建（`torch.version.hip` 非空）下传 `device_id=None`，让 `new_group` 回到完整 bootstrap 路径；初始与恢复两个调用点都已处理。不设环境变量开关，单节点 DCU 运行也自动生效。
 
 ### 新增配置与启动脚本
 
 - `configs/dcu_large.json`：`cuda`/`nccl`/**`float32`**（RCCL 的 FP64 reduce 不可靠；float32 容差 `rtol=1e-4/atol=1e-6` 已在 `cli._tolerances`、`runtime.train_step`、`conftest.assert_numerical_step` 三处就绪）、`world_size 32`（`dp_size 8 × pp_size 4`）、`cluster {"nodes": 4, ...}`、`failure_rank 8`（跨节点失效）。`num_layers 4` 使模块数 7 ≥ `pp_size`；`global_batch_size 64` 使 `global_micro_batches 32` 能被 `dp_size 8` 整除。块分配下每条 pipeline 的 4 个 rank 落在同一节点（P2P 留在节点内），owner group 跨节点做 AllReduce。
-- `scripts/launch_dcu.sh`：Slurm + Docker。`-w <NODELIST>` 下 `NODE0` 取自 `scontrol show hostnames`，**HEAD_IP 和控制器容器都在 node0 计算节点上取/运行**（登录节点 `ip addr show eno1` 拿到的是登录节点 IP，且登录节点不能 `docker run`），也支持 `--head-ip` 直接传入。`--jobid` 默认取 `$SLURM_JOB_ID` 并加 `--overlap`（agent 与控制器是同一 allocation 下的两个 srun）。docker 参数：`--network=host --ipc=host --privileged --shm-size=64G --ulimit memlock=-1:-1 --group-add video --group-add render --device=/dev/kfd --device=/dev/mkfd --device=/dev/dri -v /opt/hyhal:/opt/hyhal:ro`。导出 `NCCL_IB_HCA="shca_0:1,shca_1:1,shca_2:1,shca_3:1"`、`NCCL_SOCKET_IFNAME=eno1`、`GLOO_SOCKET_IFNAME=eno1`、`NCCL_NET_PLUGIN=shca`、`NCCL_PXN_DISABLE=0`、`NCCL_PLUGIN_P2P=ib`、`RCCL_PXN_GPU_BALANCE=1`、`UCX_IB_NUM_PATHS=1`、`HSA_FORCE_FINE_GRAIN_PCIE=1`、`CHAMELEON_SKIP_CONTAINER_CHECK=1`、`CHAMELEON_NCCL_NO_SPLIT=1`。先后台起 agent 再前台起控制器，agent 对控制器做带上限的重连，所以不依赖启动顺序。
+- 控制器地址只来自 config 的 `controller_host` 或 `CHAMELEON_CONTROLLER_HOST`，都没有时直接报错；`controller_interface` 只供脚本在 node0 上解析 HEAD_IP。
+- `scripts/launch_dcu.sh`：Slurm + Docker。`-w <NODELIST>` 下 `NODE0` 取自 `scontrol show hostnames`，**HEAD_IP 和控制器容器都在 node0 计算节点上取/运行**（登录节点 `ip addr show eno1` 拿到的是登录节点 IP，且登录节点不能 `docker run`），也支持 `--head-ip` 直接传入。`--jobid` 默认取 `$SLURM_JOB_ID` 并加 `--overlap`（agent 与控制器是同一 allocation 下的两个 srun）。docker 参数：`--init --network=host --ipc=host --privileged --shm-size=64G --ulimit memlock=-1:-1 --group-add video --group-add render --device=/dev/kfd --device=/dev/mkfd --device=/dev/dri -v /opt/hyhal:/opt/hyhal:ro`。导出 `NCCL_IB_HCA="shca_0:1,shca_1:1,shca_2:1,shca_3:1"`、`NCCL_SOCKET_IFNAME=eno1`、`GLOO_SOCKET_IFNAME=eno1`、`NCCL_NET_PLUGIN=shca`、`NCCL_PXN_DISABLE=0`、`NCCL_PLUGIN_P2P=ib`、`RCCL_PXN_GPU_BALANCE=1`、`UCX_IB_NUM_PATHS=1`、`HSA_FORCE_FINE_GRAIN_PCIE=1`、`CHAMELEON_SKIP_CONTAINER_CHECK=1`。先后台起 agent 再前台起控制器，agent 对控制器做带上限的重连，所以不依赖启动顺序。`--init` 让容器内 PID 1 转发 SIGTERM 并回收孤儿，srun 结束时容器不会残留占卡；控制器非零退出时脚本先杀 agent 再 `wait`，不会挂满 agent 超时。
 
 ### 与计划的两处偏离
 
@@ -1227,10 +1230,10 @@ python scripts/run_gpu_e2e.py --world-size 8 --backend nccl
 | --- | --- | --- |
 | `python -m compileall -q src tests scripts` | 0 | 语法检查通过 |
 | `bash -n scripts/launch_dcu.sh` | 0 | 启动脚本语法通过 |
-| `python -m pytest tests/unit -q --device cpu` | 0 | 906 passed（含新增 10 项契约开关/`local_world_size` 测试） |
+| `python -m pytest tests/unit -q --device cpu` | 0 | 899 passed（含新增契约开关测试；审阅后删除 7 项 `local_world_size` 用例） |
 | `python -m pytest tests/integration/test_cli.py -q --device cpu --world-size 4` | 0 | 12 passed（含新增 8 项 `cluster` 配置测试） |
-| `python -m pytest tests/distributed/test_cluster_launcher.py -q --device cpu` | 0 | 4 passed |
-| `python scripts/run_cpu_e2e.py` | 0 | 13 个 stage 全部 passed，共 1346 tests，0 failed / 0 errors / 0 skipped：unit 906、single-process-integration 306、environment 4、cluster-launcher 4、transfer-calibration 42、symmetric-runtime 17、complete-recovery 10、rerouting 12、scaled-rerouting 2、asymmetric-runtime 16、adaptive-kill 4、consecutive-and-unrecoverable 11、cli 12。报告见 `artifacts/test-results/final-cpu-summary.json`（此前记录的 1313 是更早提交上的 12-stage 矩阵，不能与本次直接做差） |
+| `python -m pytest tests/distributed/test_cluster_launcher.py -q --device cpu` | 0 | 5 passed（含审阅后新增的残留 authkey 用例与 kill 后 EOF 断言） |
+| `python scripts/run_cpu_e2e.py`（审阅修正后重跑） | 0 | 13 个 stage 全部 passed，共 1340 tests，0 failed / 0 errors / 0 skipped：unit 899、single-process-integration 306、environment 4、cluster-launcher 5、transfer-calibration 42、symmetric-runtime 17、complete-recovery 10、rerouting 12、scaled-rerouting 2、asymmetric-runtime 16、adaptive-kill 4、consecutive-and-unrecoverable 11、cli 12。报告见 `artifacts/test-results/final-cpu-summary.json`（此前记录的 1313 是更早提交上的 12-stage 矩阵，不能与本次直接做差） |
 
 `tests/distributed/test_cluster_launcher.py` 用同一台机器上的两个**真实 agent 进程**覆盖多机控制面（不是 mock）：注册与块分配、与独立 `ReferenceTrainer` 对齐的 2 步训练、`RemoteProcess` 对真实 kill 的 exitcode/审计，以及**杀 rank 1 后的 dynamic 迁移与新 generation 前缀下的组重建**。该文件固定用 CPU/Gloo（与 `--device` 无关）：一台机器上两个 agent 无法各自独占不同的卡，CUDA 下会把两个 rank 放到同一张卡。
 
@@ -1239,6 +1242,9 @@ python scripts/run_gpu_e2e.py --world-size 8 --backend nccl
 - DCU 真机全部未执行：ROCm/HIP 环境探查、单节点 2 卡/8 卡、`profile` 与 P2P 标定、2 节点 16 rank、4 节点 32 rank 的 `train` 与 `recover-demo`。
 - 真正跨机的中继、TCPStore、`device_index` 绑卡、RCCL 的 FP32 AllReduce/P2P、`NCCL_NET_PLUGIN=shca` 与 IB 路径均未在真实网络上跑过；本机两 agent 同主机不等价于跨机。
 - 固定 NGC 容器契约在 DCU 上被 `CHAMELEON_SKIP_CONTAINER_CHECK=1` 跳过，DCU 结果不替代容器验收。
+- relay 单线程关闭语义的 EOF 断言（`test_remote_process_reports_a_real_kill_and_audits_it`）只在 Windows 上跑过；Windows 的 `closesocket` 本身会打断阻塞读，**该断言要在 Linux 上跑才有区分力**，需在计算节点容器内单跑 `tests/distributed/test_cluster_launcher.py`。
+- 跨节点 `(node, pid)` 身份检查本机无法构造（两 agent 同一 PID 命名空间），由第 5 级首次覆盖。
+- worker 回复是每步同名覆盖的 `rank-{r}-{kind}.json`，跨节点经共享文件系统读取；Lustre/GPFS 一致，NFS 依赖 close-to-open。若出现 "reply is for the wrong global step" 或回复文件不存在，再考虑改为带内传输。
 - Ruff 仍未安装，未执行 lint。
 
 ### DCU 真机验收命令（逐级放大；第 1–4 级需在计算节点的容器内执行）
@@ -1246,10 +1252,13 @@ python scripts/run_gpu_e2e.py --world-size 8 --backend nccl
 ```bash
 CHAMELEON_SKIP_CONTAINER_CHECK=1 python -c "import json;from chameleon.environment import environment_report;print(json.dumps(environment_report(),indent=2))"
 CHAMELEON_SKIP_CONTAINER_CHECK=1 python -m pytest tests/integration/test_environment.py -q --device cuda --world-size 2 --require-gpu
-CHAMELEON_SKIP_CONTAINER_CHECK=1 python -m chameleon profile --config configs/tiny_8gpu.json --output artifacts/dcu-profile.json
-CHAMELEON_SKIP_CONTAINER_CHECK=1 CHAMELEON_NCCL_NO_SPLIT=1 python -m chameleon train --config configs/tiny_8gpu.json
-bash scripts/launch_dcu.sh 2 configs/dcu_large.json train -w <NODELIST> --jobid <id> --image <image>
-bash scripts/launch_dcu.sh 4 configs/dcu_large.json recover-demo -w <NODELIST> --jobid <id> --image <image> -- --profile artifacts/dcu-profile.json --inter-fault-duration-s 600
+CHAMELEON_SKIP_CONTAINER_CHECK=1 python -m pytest tests/distributed/test_cluster_launcher.py -q --device cpu
+CHAMELEON_SKIP_CONTAINER_CHECK=1 python -m chameleon profile --config configs/dcu_large.json --output artifacts/dcu-large-profile.json
+CHAMELEON_SKIP_CONTAINER_CHECK=1 python -m chameleon train --config configs/tiny_8gpu.json
+bash scripts/launch_dcu.sh 4 configs/dcu_large.json train -w <NODELIST> --jobid <id> --image <image>
+bash scripts/launch_dcu.sh 4 configs/dcu_large.json recover-demo -w <NODELIST> --jobid <id> --image <image> -- --profile artifacts/dcu-large-profile.json --inter-fault-duration-s 600
 ```
 
-每级判据：报告 JSON 的 `status == "passed"`、`audit.clean == true`、`leaked_pids` 为空、`committed_global_step` 达到配置步数；2 节点及以上额外核对 ready 报告里每个 rank 的 `device` 是本机卡号而不是 global rank。
+profile 必须用与 recover-demo **同一份** config 生成：profile identity 含参数形状与 dtype，`tiny_8gpu`（hidden 4、float64）生成的 profile 无法被 `dcu_large`（hidden 64、float32）加载。`profile` 只起单进程训练 + 2 卡标定，单节点容器内即可跑。`launch_dcu.sh` 要求节点数与 config 的 `cluster.nodes` 一致，仓库只有 4 节点的 `dcu_large.json`；需要 2 节点 16 rank 的中间级时，复制一份把 `nodes` 改为 2、`world_size` 改为 16、`dp_size` 改为 4。
+
+每级判据：报告 JSON 的 `status == "passed"`、`audit.clean == true`、`leaked_pids` 为空、`committed_global_step` 达到配置步数；多节点额外核对 ready 报告里每个 rank 的 `device` 是本机卡号而不是 global rank，且 `audit.nodes` 覆盖每个节点。

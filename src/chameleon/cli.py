@@ -157,7 +157,6 @@ def _launcher(config):
     from .cluster import ClusterLauncher
 
     launcher = ClusterLauncher(cluster["nodes"], host=cluster["controller_host"],
-                               interface=cluster["controller_interface"],
                                port=cluster["controller_port"],
                                artifact_dir=config["artifact_dir"],
                                timeout_s=cluster["timeout_s"])

@@ -25,14 +25,11 @@ EXPECTED_PACKAGES = {
 }
 
 
-def validate_device(device: str, world_size: int, *, local_world_size: int | None = None) -> str:
+def validate_device(device: str, world_size: int) -> str:
     if device not in ("cpu", "cuda"):
         raise ValueError("device must be cpu or cuda")
     if type(world_size) is not int or world_size < 1:
         raise ValueError("world_size must be an integer >= 1")
-    if local_world_size is not None and (type(local_world_size) is not int
-                                         or not 1 <= local_world_size <= world_size):
-        raise ValueError("local_world_size must be an integer in [1, world_size]")
     import torch
     import torch.distributed as dist
 
@@ -42,10 +39,8 @@ def validate_device(device: str, world_size: int, *, local_world_size: int | Non
         if not dist.is_gloo_available():
             raise RuntimeError("CPU mode requires real Gloo")
         return "gloo"
-    # Multi-node runs only need this node's own cards; single-node keeps the world-size check.
-    required = world_size if local_world_size is None else local_world_size
-    if not torch.cuda.is_available() or torch.cuda.device_count() < required:
-        raise RuntimeError(f"CUDA requires {required} real visible GPUs; "
+    if not torch.cuda.is_available() or torch.cuda.device_count() < world_size:
+        raise RuntimeError(f"CUDA requires {world_size} real visible GPUs; "
                            f"found {torch.cuda.device_count()}")
     if not dist.is_nccl_available():
         raise RuntimeError("CUDA mode requires real NCCL")
@@ -55,15 +50,6 @@ def validate_device(device: str, world_size: int, *, local_world_size: int | Non
 def container_check_skipped() -> bool:
     """The DCU/ROCm platform cannot satisfy the fixed NGC contract; skipping must be recorded."""
     return os.environ.get("CHAMELEON_SKIP_CONTAINER_CHECK") == "1"
-
-
-def _os_release() -> dict:
-    if sys.platform != "linux":
-        return {}
-    try:
-        return platform.freedesktop_os_release()
-    except OSError:
-        return {}
 
 
 def environment_report() -> dict:
@@ -76,16 +62,12 @@ def environment_report() -> dict:
             packages[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
             packages[name] = None
-    try:
-        nccl = torch.cuda.nccl.version() if dist.is_available() and dist.is_nccl_available() else None
-    except BaseException:
-        # ROCm reaches RCCL through the same API; some builds cannot report a version.
-        nccl = None
+    nccl = torch.cuda.nccl.version() if dist.is_available() and dist.is_nccl_available() else None
     if isinstance(nccl, tuple):
         nccl = ".".join(map(str, nccl))
     return {
         "system": platform.system(),
-        "os_release": _os_release(),
+        "os_release": platform.freedesktop_os_release() if sys.platform == "linux" else {},
         "python": platform.python_version(), "executable": sys.executable,
         "cwd": str(Path.cwd()), "torch": torch.__version__,
         "cuda": torch.version.cuda, "hip": torch.version.hip, "nccl": nccl, "packages": packages,

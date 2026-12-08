@@ -4,11 +4,10 @@ import argparse
 from datetime import timedelta
 import multiprocessing as mp
 from multiprocessing import AuthenticationError
-from multiprocessing.connection import Client, Connection, answer_challenge, deliver_challenge
+from multiprocessing.connection import Client, Connection, answer_challenge, deliver_challenge, wait
 import os
 from pathlib import Path
 import socket
-import struct
 import threading
 import time
 import traceback
@@ -18,25 +17,19 @@ from .process_control import child_process_leaks, terminate_processes, write_jso
 
 AUTHKEY_FILE = "cluster.authkey"
 PROBE_TTL_S = 0.02
-SIOCGIFADDR = 0x8915
-
-
-def interface_address(interface: str) -> str:
-    """Resolve this node's fabric address; a login node's address is never usable."""
-    import fcntl
-
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-        packed = fcntl.ioctl(probe.fileno(), SIOCGIFADDR,
-                             struct.pack("256s", interface.encode("ascii")[:15]))
-    return socket.inet_ntoa(packed[20:24])
 
 
 def probe_name(host, pid) -> str:
     return f"cluster-probe-{host}-{pid}.json"
 
 
-def controller_host(host=None, interface="eno1") -> str:
-    return host or os.environ.get("CHAMELEON_CONTROLLER_HOST") or interface_address(interface)
+def controller_host(host=None) -> str:
+    """launch_dcu.sh resolves the fabric address on node0; a login node's address is never usable."""
+    resolved = host or os.environ.get("CHAMELEON_CONTROLLER_HOST")
+    if not resolved:
+        raise ValueError("cluster controller address is unset: give controller_host in the config "
+                         "or CHAMELEON_CONTROLLER_HOST")
+    return resolved
 
 
 def tcp_store(host, port, *, is_master, timeout):
@@ -86,36 +79,30 @@ def _receive(connection, deadline, label):
     return connection.recv()
 
 
-def _relay_frames(source, sink):
-    """Forward whole frames, so either peer can still choose recv_bytes() or recv()."""
+def _relay(pipe, remote):
+    """Forward whole frames both ways, so either peer can still choose recv_bytes() or recv().
+
+    One thread owns both ends: on Linux, closing a socket that another thread is blocked reading
+    does not send FIN, so a killed worker's EOF would only reach the controller at its deadline.
+    """
+    peers = {pipe: remote, remote: pipe}
     try:
         while True:
-            sink.send_bytes(source.recv_bytes())
-    except (EOFError, OSError, ValueError):
+            for source in wait(list(peers)):
+                peers[source].send_bytes(source.recv_bytes())
+    except (EOFError, OSError):
         pass
     finally:
-        # Closing both ends propagates a killed worker's EOF to the controller, and vice versa.
-        for end in (source, sink):
-            try:
-                end.close()
-            except OSError:
-                pass
-
-
-def _start_relay(pipe, remote):
-    for source, sink in ((pipe, remote), (remote, pipe)):
-        threading.Thread(target=_relay_frames, args=(source, sink), daemon=True).start()
+        pipe.close()
+        remote.close()
 
 
 def _device_count(override=None) -> int:
     if override is not None:
         return override
-    try:
-        import torch
+    import torch
 
-        return torch.cuda.device_count()
-    except BaseException:
-        return 0
+    return torch.cuda.device_count()
 
 
 class NodeAgent:
@@ -186,10 +173,9 @@ def agent_main(argv=None) -> int:
     host, _, port = arguments.controller.rpartition(":")
     root = Path(arguments.artifact_dir)
     root.mkdir(parents=True, exist_ok=True)
+    devices = _device_count(arguments.devices)
     # The controller reads worker replies as files, so prove this node shares the directory.
-    write_json_atomic(root / probe_name(socket.gethostname(), os.getpid()),
-                      {"node": socket.gethostname(), "pid": os.getpid(),
-                       "devices": _device_count(arguments.devices)})
+    write_json_atomic(root / probe_name(socket.gethostname(), os.getpid()), {})
     deadline = time.monotonic() + arguments.timeout_s
     authkey_path = Path(arguments.authkey_file or root / AUTHKEY_FILE)
     while True:
@@ -204,7 +190,7 @@ def agent_main(argv=None) -> int:
     agent = NodeAgent(host, int(port), authkey)
     try:
         connection.send({"role": "agent", "host": socket.gethostname(), "pid": os.getpid(),
-                         "devices": _device_count(arguments.devices)})
+                         "devices": devices})
         while True:
             try:
                 request = connection.recv()
@@ -224,7 +210,7 @@ def agent_main(argv=None) -> int:
             for rank, pipe in pending:
                 relay = _connect(agent.host, agent.port, authkey, relay_deadline)
                 relay.send({"role": "relay", "rank": rank})
-                _start_relay(pipe, relay)
+                threading.Thread(target=_relay, args=(pipe, relay), daemon=True).start()
     finally:
         terminate_processes(list(agent.processes.values()))
         connection.close()
@@ -240,6 +226,8 @@ class _AgentChannel:
     def request(self, payload, timeout):
         self.connection.send(payload)
         if not self.connection.poll(timeout):
+            # A late reply would answer the next request, so this channel is unusable from here on.
+            self.connection.close()
             raise TimeoutError(f"cluster agent on {self.host} did not answer {payload['command']}")
         reply = self.connection.recv()
         if "error" in reply:
@@ -263,6 +251,8 @@ class RemoteProcess:
 
     def __init__(self, agent, rank, pid, timeout_s):
         self._agent, self.rank, self.pid, self._timeout_s = agent, rank, pid, timeout_s
+        # Each node's container has its own PID namespace, so a process is (node, pid).
+        self.node = agent.host
         self._exitcode = None
 
     def _row(self):
@@ -304,36 +294,42 @@ class RemoteProcess:
 class ClusterLauncher:
     """Controller side: register agents, host the rendezvous store, own the relayed pipes."""
 
-    def __init__(self, nodes: int, *, host=None, interface="eno1", port=29500, store_port=None,
+    def __init__(self, nodes: int, *, host=None, port=29500, store_port=None,
                  authkey_file=None, artifact_dir="artifacts/test-results", timeout_s=300.):
         if type(nodes) is not int or nodes < 1:
             raise ValueError("cluster nodes must be an integer >= 1")
         self.nodes, self.port = nodes, port
-        self.host = controller_host(host, interface)
+        self.host = controller_host(host)
         self.store_port = port + 1 if store_port is None else store_port
         self.timeout_s = timeout_s
         self.root = Path(artifact_dir)
         self.root.mkdir(parents=True, exist_ok=True)
-        self.authkey_path = Path(authkey_file) if authkey_file else self.root / AUTHKEY_FILE
-        self._authkey = os.urandom(32)
-        _write_authkey(self.authkey_path, self._authkey)
+        # Bind before publishing the key, so a failed bind leaves no authkey behind.
         self._socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._socket.bind((self.host, self.port))
         self._socket.listen(128)
+        self.authkey_path = Path(authkey_file) if authkey_file else self.root / AUTHKEY_FILE
+        self._authkey = os.urandom(32)
+        _write_authkey(self.authkey_path, self._authkey)
         self.agents, self._store = [], None
 
     def _accept(self, deadline):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("cluster launcher timed out waiting for a connection")
-        self._socket.settimeout(remaining)
-        client, _ = self._socket.accept()
-        client.setblocking(True)
-        connection = Connection(client.detach())
-        deliver_challenge(connection, self._authkey)
-        answer_challenge(connection, self._authkey)
-        return connection
+        """Drop peers that fail the handshake, such as an agent holding a crashed run's authkey."""
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("cluster launcher timed out waiting for a connection")
+            self._socket.settimeout(remaining)
+            client, _ = self._socket.accept()
+            client.setblocking(True)
+            connection = Connection(client.detach())
+            try:
+                deliver_challenge(connection, self._authkey)
+                answer_challenge(connection, self._authkey)
+                return connection
+            except (AuthenticationError, EOFError, OSError):
+                connection.close()
 
     def start(self):
         """Accept one agent per node and prove the working directory is actually shared."""
@@ -363,10 +359,6 @@ class ClusterLauncher:
         if len(plan) < world_size:
             raise RuntimeError(f"cluster has {len(plan)} devices for {world_size} ranks")
         return plan
-
-    def local_world_size(self, world_size):
-        plan = self.placement(world_size)
-        return max(sum(node == index for node, _ in plan) for index in range(len(self.agents)))
 
     def store_spec(self, prefix):
         """One controller-hosted TCPStore serves every generation through its own prefix."""

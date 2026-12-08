@@ -1230,13 +1230,12 @@ python scripts/run_gpu_e2e.py --world-size 8 --backend nccl
 | `python -m pytest tests/unit -q --device cpu` | 0 | 906 passed（含新增 10 项契约开关/`local_world_size` 测试） |
 | `python -m pytest tests/integration/test_cli.py -q --device cpu --world-size 4` | 0 | 12 passed（含新增 8 项 `cluster` 配置测试） |
 | `python -m pytest tests/distributed/test_cluster_launcher.py -q --device cpu` | 0 | 4 passed |
-| `python scripts/run_cpu_e2e.py` | 进行中 | 前 6 个 stage 全通过：unit 906、single-process-integration 306、environment 4、cluster-launcher 4、transfer-calibration 42、symmetric-runtime 17；共 1279 tests，0 failed / 0 errors / 0 skipped。runner 为 fail-fast，余下 7 个 stage（complete-recovery、rerouting、scaled-rerouting、asymmetric-runtime、adaptive-kill、consecutive-and-unrecoverable、cli）未跑完 |
+| `python scripts/run_cpu_e2e.py` | 0 | 13 个 stage 全部 passed，共 1346 tests，0 failed / 0 errors / 0 skipped：unit 906、single-process-integration 306、environment 4、cluster-launcher 4、transfer-calibration 42、symmetric-runtime 17、complete-recovery 10、rerouting 12、scaled-rerouting 2、asymmetric-runtime 16、adaptive-kill 4、consecutive-and-unrecoverable 11、cli 12。报告见 `artifacts/test-results/final-cpu-summary.json`（此前记录的 1313 是更早提交上的 12-stage 矩阵，不能与本次直接做差） |
 
 `tests/distributed/test_cluster_launcher.py` 用同一台机器上的两个**真实 agent 进程**覆盖多机控制面（不是 mock）：注册与块分配、与独立 `ReferenceTrainer` 对齐的 2 步训练、`RemoteProcess` 对真实 kill 的 exitcode/审计，以及**杀 rank 1 后的 dynamic 迁移与新 generation 前缀下的组重建**。该文件固定用 CPU/Gloo（与 `--device` 无关）：一台机器上两个 agent 无法各自独占不同的卡，CUDA 下会把两个 rank 放到同一张卡。
 
 ### 未验证项（不得据此把任何 task 标为完成）
 
-- CPU 全量 runner 未跑完（上表最后一行）。
 - DCU 真机全部未执行：ROCm/HIP 环境探查、单节点 2 卡/8 卡、`profile` 与 P2P 标定、2 节点 16 rank、4 节点 32 rank 的 `train` 与 `recover-demo`。
 - 真正跨机的中继、TCPStore、`device_index` 绑卡、RCCL 的 FP32 AllReduce/P2P、`NCCL_NET_PLUGIN=shca` 与 IB 路径均未在真实网络上跑过；本机两 agent 同主机不等价于跨机。
 - 固定 NGC 容器契约在 DCU 上被 `CHAMELEON_SKIP_CONTAINER_CHECK=1` 跳过，DCU 结果不替代容器验收。

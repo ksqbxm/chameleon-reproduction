@@ -1,5 +1,13 @@
 # 项目进度
 
+## 2026-12-10 Chameleon 作为 SOFT 的端到端基线
+
+在 `feat/e2e-qwen3-eval` 上基于 `7b55e10` 增加按 stage 构建的 Qwen3、BF16 权重和 FP32 AdamW 状态、真实数据缓存导出、最小可训练 PP 搜索、冻结布局、按 D 决策和连续故障测量。启动与导入方法见 [基线实验说明](E2E_BASELINE.md)。运行读取 SOFT v2 的实际 spec。tiny 继续使用原有 profile，正式 Qwen 测量使用由各 stage 实测合成的 v4 profile。
+
+- 64 卡与 128 卡默认配置各展开 63 行。通过本仓库的报告入口，SOFT v2 原生导入、模拟及出图在临时目录的合成测量上完成。覆盖表保留旧 PP 的恢复 OOM，最终比较组未混入旧 PP。硬件或输入证据不一致会被拒绝。
+- 故障分区搜索在 400 组随机小规模配置上与穷举一致，另已核验 64 层、PP=42 及多个微批次数。额外一组合成的高差异层耗时在 60 秒观测窗口内未完成，正式画像的搜索延迟仍需实测。Equation 8 计入故障边界内已发生的耗时，只有缺少完整幸存副本才记录 Abort。缓存校验覆盖每个计算节点的全部数组，发布中断可重试。
+- 完整 CPU runner 共 14 个阶段，1371 项通过，零失败、零跳过。最后的修改另跑 141 项针对性回归，覆盖 Qwen 真实进程恢复、单个模块及全部幸存副本丢失、窗口耗尽、摘要错误、容量与缓存。本机为 CPU 版 PyTorch，无 HIP 设备。64 卡 Slurm 启动仅做过 dry-run，尚无目标集群的原生数据缓存、实测最小 PP 或正式吞吐结果。
+
 本文件是唯一进度记录位置。Task 01 的工程骨架、数据合同和环境测试已实现；Task 02 的模型、确定性数据、单进程 reference 和 step commit 已实现；Task 03 的全局 loss/sample accounting、单设备 owner gradient SUM 与一次归一化及对照测试已实现；Task 04 的 Profiler 和校准已实现，服务器回归及双 GPU 状态见下表；Task 05 的 1F1B 依赖、Eq.9–14 估计和 profile 接口已实现，审阅后 161 项算法单测通过，3 项真实 profile 接入因本机缺少 torch 待验；Task 06 的 dynamic Planner、batch/layer search 已实现，审阅后本机 CPU 指定组合 288 passed，固定容器复验待执行；Task 07 的完整 survivor sources、Hungarian 字节匹配、DSATUR 和 Restorer manifest/transition 规划已实现，审阅后指定算法 CPU 组合 135 passed、相关算法回归 584 passed，补充真实 inventory 与字节校准因本机缺 torch 待验。当前 profile 唯一格式为 version 3，旧文件需要重新采样。本机结果不替代固定容器验收。真实 GPU 验收由用户在服务器启动；此前按用户要求重跑本机 CUDA 命令，因缺少 torch 在配置阶段退出。Task09 的对称分布式训练 runtime 和验收测试已实现，真实 CPU/GPU 训练因本机缺少 torch 待验；Task12 已补齐完整状态迁移与 survivor group 重建实现和验收测试；Task 13/14 真实 CPU 路径已通过，GPU 待验。Task 15 的 CLI、D 无关 dynamic search cache、CPU/GPU 统一 runner、配置与 README 已实现，本机完整 CPU runner 1313 passed / 0 skipped；固定容器、8 GPU 和 Ruff 仍待验，因此不标记最终完成。
 
 Task 08 的 Equation8 自适应选择、独立 rerouting candidate 与 Planner/Estimator/Restorer 组合已实现并审阅修正；本机指定 CPU 组合 108 passed，合同及 Task05–08 算法回归 746 passed。固定容器复验待执行；受影响真实 inventory/校准补测为 39 passed / 22 errors（缺 torch），真实训练中的策略切换按总计划在 Task13 验证。

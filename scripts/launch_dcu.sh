@@ -3,6 +3,10 @@
 # Nothing runs on the login node except srun itself; HEAD_IP is resolved on node0.
 set -euo pipefail
 
+if [[ ${3:-} == eval ]]; then
+    exec bash "$(dirname "$0")/launch_eval.sh" "$@"
+fi
+
 usage() {
     cat >&2 <<'USAGE'
 usage: launch_dcu.sh <nodes> <config> <train|recover-demo> [options] [-- extra args]

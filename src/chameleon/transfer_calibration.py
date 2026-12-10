@@ -104,7 +104,7 @@ def run_transfer_calibration(device: str, world_size: int = 2, *,
                              tensor_bytes: tuple[int, ...] = (64, 4096, 65536),
                              warmup: int = 2, iterations: int = 3, bootstrap_rounds: int = 2,
                              timeout_s: float = 60,
-                             artifact_dir: str = "artifacts/test-results") -> dict:
+                             artifact_dir: str = "artifacts/test-results", external_output=False) -> dict:
     _integer("world_size", world_size)
     if world_size != 2:
         raise ValueError("transfer calibration requires exactly two real ranks")
@@ -112,7 +112,7 @@ def run_transfer_calibration(device: str, world_size: int = 2, *,
         _integer(name, value, 0 if name == "warmup" else 1)
     _finite("timeout_s", timeout_s, positive=True)
     _validate_sizes(tensor_bytes)
-    if Path(artifact_dir).is_absolute():
+    if Path(artifact_dir).is_absolute() and not external_output:
         raise ValueError("artifact_dir must be relative to the project working directory")
     backend = validate_device(device, world_size)
     root = Path(artifact_dir)

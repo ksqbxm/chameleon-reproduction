@@ -101,7 +101,7 @@ def train_rerouted_step(topology, rank, model, optimizer, pp_group, owner_groups
     dist.barrier()
     _synchronize(device)
     start = time.monotonic()
-    incoming, graphs, losses = {}, {}, {}
+    incoming, graphs, losses, consumed = {}, {}, {}, []
     trace, communication = [], []
     for round_id, operations in enumerate(execution_rounds(topology)):
         outgoing = {}
@@ -112,10 +112,12 @@ def train_rerouted_step(topology, rank, model, optimizer, pp_group, owner_groups
             left = time.monotonic() - origin
             if kind == "forward":
                 batch = make_batch(batches[p][mb], model.config, device=device) if s in (0, topology.pp_size - 1) else None
+                if s == 0 and hasattr(batch,"witnesses"):
+                    consumed.extend(batch.witnesses)
                 inputs = batch.inputs if s == 0 else incoming.pop(op.key).requires_grad_()
-                output = model(inputs)
+                output = model(inputs, batches[p][mb]) if hasattr(model.config, "family") else model(inputs)
                 if s == topology.pp_size - 1:
-                    output = micro_batch_loss_sum(output, batch.targets)
+                    output = batch.loss(output, model.config) if hasattr(model.config, "family") else micro_batch_loss_sum(output, batch.targets)
                     losses[p, mb] = output.detach()
                 graphs[p, s, mb] = inputs, output
                 outgoing[op.key] = output
@@ -187,5 +189,7 @@ def train_rerouted_step(topology, rank, model, optimizer, pp_group, owner_groups
                   loss_global_sum=global_loss[0].item(), global_sample_count=int(global_loss[1].item()),
                   pipeline_wall_time_s=pipeline_s, training_wall_time_s=completed_s - (start - origin),
                   optimizer_completed_s=completed_s, device=str(device), backend=dist.get_backend(), profile_step=None)
+    if hasattr(model.config,"family"):
+        report["consumed_samples"] = consumed
     _capture_worker_state(model, optimizer, capture_path)
     return report

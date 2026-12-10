@@ -24,6 +24,9 @@ def next_sample_ids(state: ClusterState) -> tuple[int, ...]:
 
 def make_batch(sample_ids: Iterable[int], config: ModelConfig, *,
                device: str = "cpu") -> SampleBatch:
+    if getattr(config, "family", None) == "qwen3":
+        from .eval_data import cache_batch
+        return cache_batch(config.cache, tuple(sample_ids), device)
     ids = tuple(sample_ids)
     if not ids:
         raise ValueError("sample_ids must not be empty")

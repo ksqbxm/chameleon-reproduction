@@ -168,3 +168,21 @@ def test_unknown_common_control_is_distinct_from_zero_transition():
 def test_transition_components_are_validated_before_they_can_enter_scoring(field, value):
     with pytest.raises(ValueError, match=field):
         replace(candidate("dynamic", 1., 0.).transition, **{field: value})
+
+
+def test_measured_pause_can_change_policy_or_exhaust_the_window(monkeypatch):
+    from chameleon.decision_center import DecisionCenter
+    from chameleon.eval_run import select_in_window
+    policies=(candidate("rerouting",2.,0.),candidate("dynamic",1.,10.))
+    center=object.__new__(DecisionCenter)
+    center.evaluate_candidates=lambda *_:policies
+    assert center.select(None,None,40.).plan.policy=="dynamic"
+    monkeypatch.setattr("chameleon.eval_run.time.monotonic_ns",lambda:25_000_000_000)
+    record={}
+    decision=select_in_window(center,None,None,40.,0,record)
+    assert decision.plan.policy=="rerouting" and decision.score==5*15/40
+    assert record["remaining_interval_s"]==15 and decision.inter_fault_duration_s==40
+    with pytest.raises(NoUsablePolicyError):
+        select_in_window(center,None,None,25.,0,record)
+    assert record["remaining_interval_s"]==0 and len(record["rejected_candidates"])==2
+    assert "aborted" not in record

@@ -139,6 +139,17 @@ class NodeAgent:
 
     def handle(self, request):
         command = request["command"]
+        if command == "capacity":
+            import torch
+            from .profiler import device_identity
+            from .eval_data import verify_cache
+            return {"cache_manifest_sha256":verify_cache(Path(request["cache_dir"])),
+                    "devices": [dict(index=i, free=int(free), total=int(total), identity=device_identity(torch.device("cuda",i)))
+                                for i in range(torch.cuda.device_count())
+                                for free,total in [torch.cuda.mem_get_info(i)]],
+                    "host":socket.gethostname(), "allocation_node":os.environ.get("CHAMELEON_NODE_HOST"),
+                    "node_index":os.environ.get("CHAMELEON_NODE_INDEX"), "hip":torch.version.hip, "torch":str(torch.__version__),
+                    "rccl":torch.cuda.nccl.version() if torch.cuda.is_available() else None}, []
         if command == "probe":
             return {"workers": self._workers()}, []
         if command == "signal":
@@ -190,7 +201,7 @@ def agent_main(argv=None) -> int:
     agent = NodeAgent(host, int(port), authkey)
     try:
         connection.send({"role": "agent", "host": socket.gethostname(), "pid": os.getpid(),
-                         "devices": devices})
+                         "devices": devices, "node_index":os.environ.get("CHAMELEON_NODE_INDEX")})
         while True:
             try:
                 request = connection.recv()
@@ -221,6 +232,7 @@ class _AgentChannel:
     def __init__(self, connection, hello):
         self.connection, self.host = connection, hello["host"]
         self.pid, self.devices = hello["pid"], hello["devices"]
+        self.node_index = hello.get("node_index")
         self.workers, self._probed = {}, 0.
 
     def request(self, payload, timeout):
@@ -340,6 +352,10 @@ class ClusterLauncher:
             if hello.get("role") != "agent":
                 raise RuntimeError("cluster registration protocol mismatch")
             self.agents.append(_AgentChannel(connection, hello))
+        if any(agent.node_index is not None for agent in self.agents):
+            if sorted(int(a.node_index) for a in self.agents) != list(range(self.nodes)):
+                raise ValueError("agent node indices differ from Slurm placement")
+            self.agents.sort(key=lambda a:int(a.node_index))
         missing = [agent.host for agent in self.agents if not self._probe(agent).exists()]
         if missing:
             raise RuntimeError(f"working directory {self.root} is not shared with {missing}; "
@@ -379,6 +395,7 @@ class ClusterLauncher:
                 {"command": "spawn", "ranks": [rank for rank, _ in items],
                  "device_indices": [device for _, device in items], "args": arguments},
                 max(0., deadline - time.monotonic()))
+            self.agents[node].invalidate()
             pids.update({int(rank): pid for rank, pid in reply["pids"].items()})
         connections = {}
         while len(connections) < world_size:

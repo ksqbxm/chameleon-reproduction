@@ -393,6 +393,11 @@ def build_parser():
 
 
 def main(argv=None):
+    import sys
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] in ("eval-config","eval-export-contract","eval","eval-report"):
+        from .eval_cli import main as eval_main
+        return eval_main(argv)
     arguments = build_parser().parse_args(argv)
     output = arguments.report if arguments.command == "profile" else arguments.output
     config = None

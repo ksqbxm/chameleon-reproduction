@@ -91,7 +91,8 @@ def tensor_inventory(model, optimizer, *, committed_global_step: int) -> dict[st
         row = result[tensor.module_id]
         row["parameter_bytes" if tensor.kind == "parameter" else "adamw_bytes"] += tensor.nbytes
         if tensor.kind == "parameter":
-            gradient = parameters[tensor.parameter_name].grad
+            p = parameters[tensor.parameter_name]
+            gradient = optimizer.grads.get(p) if hasattr(optimizer, "grads") else p.grad
             if gradient is not None:
                 row["gradient_bytes"] += gradient.numel() * gradient.element_size()
     return result
@@ -432,6 +433,24 @@ def validate_device_identity(device):
 
 
 def validate_snapshot(payload: dict, expected_identity: dict) -> None:
+    if payload.get("schema_version") == 4:
+        require_exact_fields(payload, ("schema_version", "identity", "metrics", "stage_profiles", "steps", "calibrations"), "stage-composed profile")
+        if not payload["stage_profiles"] or len(payload["calibrations"]) != 1:
+            raise ValueError("stage-composed profile requires actual profiles and transfer calibration")
+        if payload["identity"] != expected_identity:
+            raise ValueError("stage-composed profile identity mismatch")
+        from .transfer_calibration import validate_calibration
+        _validate_identity(expected_identity)
+        for calibration in payload["calibrations"]:
+            validate_calibration(calibration)
+        for stage in payload["stage_profiles"]:
+            if stage.get("schema_version") != SCHEMA_VERSION:
+                raise ValueError("expected a measured stage profile")
+            validate_snapshot(stage, stage["identity"])
+        from .eval_profile import assemble
+        if payload != assemble(payload["stage_profiles"], payload["calibrations"][0]):
+            raise ValueError("composed profile differs from its measured stages")
+        return
     require_exact_fields(payload, ("schema_version", "identity", "ema_alpha", "metrics", "steps", "calibrations"), "profile")
     if type(payload["schema_version"]) is not int or payload["schema_version"] != SCHEMA_VERSION:
         raise ValueError("unsupported profile schema version")

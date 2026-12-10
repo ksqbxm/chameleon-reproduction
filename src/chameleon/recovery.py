@@ -74,28 +74,33 @@ def validate_manifest(manifest, sources):
 
 
 def live_tensors(model, optimizer):
-    return {(name, kind): parameter if kind == "parameter" else optimizer.state[parameter][kind]
+    states = optimizer.state
+    return {(name, kind): parameter if kind == "parameter" else states[parameter][kind]
             for name, parameter in model.named_parameters() if parameter.requires_grad
-            for kind in ADAMW_FIELDS}
+            for kind in ("parameter", *states[parameter])}
 
 
 def tensor_digest(tensor):
     """Hash exact tensor bytes, independently of torch.save container metadata."""
     import torch
-    raw = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
-    return hashlib.sha256(raw).hexdigest()
+    raw = tensor.detach().contiguous().reshape(-1).view(torch.uint8)
+    digest = hashlib.sha256()
+    for chunk in raw.split(8 << 20):
+        digest.update(chunk.cpu().numpy())
+    return digest.hexdigest()
 
 
 def inspect_live_state(model, optimizer, committed_step):
     inventory = adamw_inventory(model, optimizer, committed_global_step=committed_step)
     tensors = live_tensors(model, optimizer)
+    states = optimizer.state
     return dict(tensors=[asdict(t) for t in inventory],
                 hashes=[dict(key=list(t.key), digest=tensor_digest(tensors[t.key])) for t in inventory],
                 parameter_steps=[dict(parameter_name=name, step=state["step"].item(),
                                       exp_avg_nonzero=state["exp_avg"].count_nonzero().item(),
                                       exp_avg_sq_nonzero=state["exp_avg_sq"].count_nonzero().item())
                                  for name, p in model.named_parameters() if p.requires_grad
-                                 for state in (optimizer.state[p],)])
+                                 for state in (states[p],)])
 
 
 def rebuild_stage(structure, modules, old_model, old_optimizer, target_tensors):
@@ -103,7 +108,12 @@ def rebuild_stage(structure, modules, old_model, old_optimizer, target_tensors):
     import torch
     from .model import PipelineStage
 
-    model = PipelineStage(deepcopy(structure), modules)
+    mixed = getattr(old_model.config, "family", None) == "qwen3"
+    if mixed:
+        from .qwen import QwenStage
+        model = QwenStage(old_model.config, modules, "meta", torch.bfloat16)
+    else:
+        model = PipelineStage(deepcopy(structure), modules)
     old_parameters = dict(old_model.named_parameters())
     for name, template in tuple(model.named_parameters()):
         value = target_tensors[name, "parameter"]
@@ -111,6 +121,10 @@ def rebuild_stage(structure, modules, old_model, old_optimizer, target_tensors):
                      else torch.nn.Parameter(value, requires_grad=template.requires_grad))
         parent_name, leaf = name.rsplit(".", 1)
         model.get_submodule(parent_name)._parameters[leaf] = parameter
+    if mixed:
+        from .mixed_precision import MasterAdam
+        old_optimizer.close_hooks()
+        return model, MasterAdam(model, old_optimizer.base_lr, old_optimizer.decay, target_tensors)
     parameter_group = dict(old_optimizer.param_groups[0])
     parameter_group["params"] = list(model.parameters())
     optimizer = torch.optim.AdamW([parameter_group])

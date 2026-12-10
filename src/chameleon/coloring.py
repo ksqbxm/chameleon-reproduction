@@ -1,5 +1,6 @@
 """Model-unit communication conflicts and deterministic greedy DSATUR rounds."""
 
+from collections import Counter, defaultdict, deque
 from itertools import combinations
 
 
@@ -18,6 +19,34 @@ def conflict_graph(unit_devices: dict[str, tuple[str, ...]]) -> dict[str, frozen
             graph[left].add(right)
             graph[right].add(left)
     return {unit: frozenset(peers) for unit, peers in graph.items()}
+
+
+def transfer_rounds(edges):
+    """DSATUR on the transfer conflict graph without materializing its cliques."""
+    pairs = defaultdict(deque)
+    degree = Counter()
+    for key in sorted(edges):
+        a,b = sorted(edges[key])
+        pairs[a,b].append(key)
+        degree.update((a,b))
+    # Parallel transfers between these endpoints are counted at both ends.
+    degrees = {(a,b):degree[a]+degree[b]-len(queue)-1 for (a,b),queue in pairs.items()}
+    colors = defaultdict(int)
+    rounds = []
+    while pairs:
+        a,b = min(pairs, key=lambda e: (-(colors[e[0]]|colors[e[1]]).bit_count(),
+                                        -degrees[e], pairs[e][0]))
+        occupied = colors[a]|colors[b]
+        bit = (occupied+1)&~occupied
+        index = bit.bit_length()-1
+        colors[a] |= bit
+        colors[b] |= bit
+        if index == len(rounds):
+            rounds.append([])
+        rounds[index].append(pairs[a,b].popleft())
+        if not pairs[a,b]:
+            del pairs[a,b]
+    return tuple(tuple(sorted(row)) for row in rounds)
 
 
 def dsatur(graph: dict[str, frozenset[str]]) -> tuple[tuple[str, ...], ...]:

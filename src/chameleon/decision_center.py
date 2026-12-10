@@ -6,13 +6,13 @@ from time import perf_counter
 
 from .contracts import (
     ClusterState, DecisionResult, ExecutionPlan, FailureEvent, ModelConfig,
-    UnrecoverableStateError, WorkerIdentity, _finite, _integer, stable_hash,
+    WorkerIdentity, _finite, _integer, stable_hash,
 )
 from .estimators import Estimator, MemoryEstimate, TimeEstimate, estimate_rerouting_time
 from .planner import DynamicPlan, NoFeasibleDynamicPlanError, Planner
 from .plan_cache import PlanCache
 from .restorer import MigrationManifest, MissingTransitionCalibrationError, Restorer, TransitionEstimate
-from .state_sources import StateTensor, WorkerInventory, build_state_source_map
+from .state_sources import MissingSurvivorSourceError, StateTensor, WorkerInventory, build_state_source_map
 
 
 @dataclass(frozen=True)
@@ -64,7 +64,7 @@ class RecoveryState:
     def survivor_state(self):
         workers = tuple(w for w in self.cluster.workers if w.worker_id not in self.failure.failed_worker_ids)
         if not workers:
-            raise UnrecoverableStateError("no surviving workers")
+            raise MissingSurvivorSourceError("no surviving workers")
         return ClusterState(workers, self.cluster.global_batch_size, self.cluster.generation,
                             self.cluster.committed_global_step)
 
@@ -181,7 +181,8 @@ class PolicyDecision(DecisionResult):
         if not self.candidate.feasible or self.plan != self.candidate.execution_plan:
             raise ValueError("decision plan must match its feasible candidate")
         expected = (self.plan.global_batch_size / self.plan.estimated_step_time_s) * (
-            (self.inter_fault_duration_s - self.plan.estimated_transition_time_s) / self.inter_fault_duration_s)
+            (self.inter_fault_duration_s - self.derivation["elapsed_before_decision_s"]
+             - self.plan.estimated_transition_time_s) / self.inter_fault_duration_s)
         if self.score != expected:
             raise ValueError("decision score must match Equation 8")
 
@@ -327,7 +328,7 @@ class DecisionCenter:
         sources, source_reasons = None, ()
         try:
             sources = build_state_source_map(survivors, state.required, state.inventories)
-        except UnrecoverableStateError as error:
+        except MissingSurvivorSourceError as error:
             source_reasons = (str(error),)
         common = restorer.common_control_time_s
         rerouting = self._rerouting(state, estimator, common, source_reasons)
@@ -379,7 +380,13 @@ class DecisionCenter:
     def select(self, state: RecoveryState, profile: dict, inter_fault_duration_s) -> PolicyDecision:
         """Evaluate once and select by Equation 8 using caller-supplied D."""
         _finite("inter_fault_duration_s", inter_fault_duration_s, positive=True)
-        candidates = tuple(self.evaluate_candidates(state, profile))
+        return self.select_candidates(self.evaluate_candidates(state, profile), inter_fault_duration_s)
+
+    @staticmethod
+    def select_candidates(candidates, inter_fault_duration_s, *, elapsed_s=0.) -> PolicyDecision:
+        """Score already evaluated policies using the time available for execution."""
+        _finite("inter_fault_duration_s", inter_fault_duration_s, positive=True)
+        _finite("elapsed_s", elapsed_s)
         if (len({candidate.policy for candidate in candidates}) != len(candidates)
                 or len({candidate.plan_id for candidate in candidates}) != len(candidates)
                 or len({(candidate.global_batch_size, candidate.generation) for candidate in candidates}) > 1):
@@ -387,7 +394,8 @@ class DecisionCenter:
         duration = inter_fault_duration_s
         record = {"equation": 8, "B": candidates[0].global_batch_size if candidates else None,
                   "D": duration, "duration_source": "caller supplied inter-fault duration; not predicted",
-                  "formula": "(B / t_step) * ((D - t_transition) / D)",
+                  "elapsed_before_decision_s": elapsed_s,
+                  "formula": "(B / t_step) * ((D - elapsed_before_decision_s - t_transition) / D)",
                   "transition_model": "policy-specific paper model; measured common control is reported separately",
                   "tie_break": "smaller transition, then stable plan ID (project rule)", "candidates": []}
         usable = []
@@ -400,11 +408,11 @@ class DecisionCenter:
             if not candidate.feasible:
                 continue
             step, transition = candidate.estimated_step_time_s, candidate.estimated_transition_time_s
-            if duration <= transition:
-                row["rejection_reasons"] = ("D <= t_transition: candidate unavailable in this window",)
+            if duration - elapsed_s <= transition:
+                row["rejection_reasons"] = ("D <= t_transition + elapsed_before_decision_s: candidate unavailable in this window",)
                 continue
             throughput = candidate.global_batch_size / step
-            fraction = (duration - transition) / duration
+            fraction = (duration - elapsed_s - transition) / duration
             score = throughput * fraction
             _finite("Equation 8 score", score, positive=True)
             row.update(score=score, throughput_samples_s=throughput, useful_window_fraction=fraction)

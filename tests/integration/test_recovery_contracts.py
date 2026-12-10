@@ -28,11 +28,11 @@ def test_manifest_binding_and_communication_order_are_checked(combination, fault
 
 
 def test_missing_unique_endpoint_inventory_is_unrecoverable(combination):
-    from chameleon.state_sources import build_state_source_map
+    from chameleon.state_sources import MissingSurvivorSourceError, build_state_source_map
     _, sources, _, _ = combination
     inventories = tuple(replace(i, tensors=tuple(t for t in i.tensors
                         if not (t.module_id == "lm_head" and t.kind == "exp_avg"))) for i in sources.inventories)
-    with pytest.raises(UnrecoverableStateError, match="lm_head"):
+    with pytest.raises(MissingSurvivorSourceError, match="lm_head"):
         build_state_source_map(sources.state, sources.required, inventories)
 
 

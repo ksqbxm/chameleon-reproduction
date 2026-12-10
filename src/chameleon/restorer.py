@@ -89,9 +89,15 @@ def migration_cost_matrix(sources: StateSourceMap, slots: tuple[TargetSlot, ...]
             or len({(s.pipeline, s.stage) for s in slots}) != len(slots)
             or any(not set(s.modules) <= modules for s in slots)):
         raise ValueError("target slots must be unique, nonempty and match survivor count")
-    return tuple(tuple(sum(t.nbytes for t in sources.required
-                           if t.module_id in slot.modules and t not in inventory.tensors)
-                       for slot in slots) for inventory in sources.inventories)
+    rows = []
+    for inventory in sources.inventories:
+        held = set(inventory.tensors)
+        missing = dict.fromkeys(modules, 0)
+        for tensor in sources.required:
+            if tensor not in held:
+                missing[tensor.module_id] += tensor.nbytes
+        rows.append(tuple(sum(missing[m] for m in slot.modules) for slot in slots))
+    return tuple(rows)
 
 
 @dataclass(frozen=True)
@@ -168,15 +174,16 @@ class Restorer:
                                    key=lambda pair: (pair[0].pipeline, pair[0].stage)))
         local = {i.worker: set(i.tensors) for i in sources.inventories}
         actions = []
+        module_sources = dict(sources.module_sources)
         for slot, worker in assignments:
             for tensor in sources.required:
                 if tensor.module_id in slot.modules:
-                    source = worker if tensor in local[worker] else sources.sources_for(tensor)[0]
+                    source = worker if tensor in local[worker] else module_sources[tensor.module_id][0]
                     actions.append(TensorAction(tensor, source, worker, slot))
         migrations = {f"transfer-{i:08d}": action for i, action in enumerate(actions) if not action.retained}
-        transfer_graph = conflict_graph({key: (a.source.worker_id, a.destination.worker_id)
-                                         for key, a in migrations.items()})
-        migration_rounds = tuple(tuple(migrations[key] for key in row) for row in dsatur(transfer_graph))
+        from .coloring import transfer_rounds
+        edges = {k:(a.source.worker_id,a.destination.worker_id) for k,a in migrations.items()}
+        migration_rounds = tuple(tuple(migrations[k] for k in row) for row in transfer_rounds(edges))
         owners = {module: tuple(worker.worker_id for slot, worker in assignments if module in slot.modules)
                   for module in modules}
         sync_rounds = synchronization_rounds(owners)
@@ -203,6 +210,18 @@ class Restorer:
             times = []
             for action in row:
                 if action.tensor.nbytes not in self._transfer_times:
+                    if self._profile["schema_version"] == 4:
+                        # Piecewise linear interpolation; large messages use the measured chunk slope.
+                        size = action.tensor.nbytes
+                        sizes = sorted(self._transfer_times)
+                        hi = next((s for s in sizes if s >= size), sizes[-1])
+                        lo = max((s for s in sizes if s < hi), default=0)
+                        if size > hi:
+                            times.append(self._transfer_times[hi] * size / hi)
+                        else:
+                            base = self._transfer_times.get(lo, 0.)
+                            times.append(base + (self._transfer_times[hi]-base)*(size-lo)/(hi-lo))
+                        continue
                     raise MissingTransitionCalibrationError(f"missing P2P calibration for tensor size {action.tensor.nbytes}")
                 times.append(self._transfer_times[action.tensor.nbytes])
             round_times.append(max(times))
@@ -210,7 +229,7 @@ class Restorer:
         return TransitionEstimate(unoverlapped_search_time_s, migration, self._bootstrap_time, {
             "migration_bytes": manifest.migration_bytes, "migration_round_times_s": tuple(round_times),
             "search_source": "caller measured search that did not overlap training",
-            "transfer_source": "slower measured direction and endpoint mean, exact tensor size",
+            "transfer_source": ("measured sizes with linear interpolation and largest-message bandwidth extrapolation" if self._profile["schema_version"] == 4 else "slower measured direction and endpoint mean, exact tensor size"),
             "common_control_source": "measured two-rank bootstrap; account equally for both policies",
             "boundary": "two-rank homogeneous calibration proxy; target-scale bootstrap, edge bandwidth, "
                         "ACK and module/optimizer reconstruction overhead require runtime measurement",

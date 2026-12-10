@@ -84,7 +84,7 @@ def _estimate_operation_time(queues, durations_s):
     while ready:
         key = ready.popleft()
         op = operations[key]
-        start = max((ends[parent] for parent in op.dependencies), default=0.)
+        start = max((ends[parent] for parent in op.dependencies), default=0)
         end = start + durations_s[key]
         _finite("operation end", end, positive=True)
         ends[key] = end
@@ -145,14 +145,16 @@ def estimate_stage_memory(layer_counts: tuple[int, ...], *, average_parameter_by
                           average_optimizer_bytes: float,
                           average_activation_bytes: float, extra_static_bytes: tuple[float, ...],
                           extra_activation_bytes: tuple[float, ...], capacities_bytes: tuple[int, ...],
-                          pipeline: int = 0) -> MemoryEstimate:
+                          pipeline: int = 0, average_gradient_bytes: float | None = None) -> MemoryEstimate:
     """Eq. 14 plus measured non-block costs. The paper's Npp-i factor is not capped by Nm."""
     _integer("pipeline", pipeline, 0)
     pp = len(layer_counts)
     if not pp or any(len(values) != pp for values in
                      (extra_static_bytes, extra_activation_bytes, capacities_bytes)):
         raise ValueError("memory inputs must cover the same nonempty stages")
-    for name, value in (("parameter", average_parameter_bytes), ("optimizer", average_optimizer_bytes),
+    if average_gradient_bytes is None:
+        average_gradient_bytes = average_parameter_bytes
+    for name, value in (("parameter", average_parameter_bytes), ("gradient", average_gradient_bytes), ("optimizer", average_optimizer_bytes),
                         ("activation", average_activation_bytes)):
         _finite(f"average {name} bytes", value)
     rows, reasons = [], []
@@ -161,7 +163,7 @@ def estimate_stage_memory(layer_counts: tuple[int, ...], *, average_parameter_by
         _finite("extra static bytes", extra_static_bytes[stage])
         _finite("extra activation bytes", extra_activation_bytes[stage])
         _integer("capacity bytes", capacities_bytes[stage], 0)
-        static = count * (2 * average_parameter_bytes + average_optimizer_bytes)
+        static = count * (average_parameter_bytes + average_gradient_bytes + average_optimizer_bytes)
         activation_slots = pp - stage
         dynamic = activation_slots * count * average_activation_bytes
         extra = extra_static_bytes[stage] + activation_slots * extra_activation_bytes[stage]
@@ -178,7 +180,7 @@ def estimate_stage_memory(layer_counts: tuple[int, ...], *, average_parameter_by
                      "peak_bytes": peak, "capacity_bytes": capacities_bytes[stage], "oom_reason": reason})
     return MemoryEstimate(tuple(rows), {"equation": 14, "average_parameter_bytes": average_parameter_bytes,
                           "average_optimizer_bytes": average_optimizer_bytes,
-                          "average_gradient_bytes": average_parameter_bytes,
+                          "average_gradient_bytes": average_gradient_bytes,
                           "average_activation_bytes": average_activation_bytes,
                           "model": "average-layer approximation plus measured endpoint tensor bytes"}, tuple(reasons))
 
@@ -251,7 +253,9 @@ class Estimator:
         activation = {name: max(self.profile["metrics"][f"modules.{name}.saved_activation_bytes"]["samples"])
                       for name in (*sizes, "loss_and_runtime")}
         averages["average_activation_bytes"] = sum(activation[name] for name in layers) / len(layers)
-        extras_static = tuple(sum(2 * sizes[name]["parameter_bytes"] + sizes[name]["adamw_bytes"]
+        if self.profile["schema_version"] == 4:
+            averages["average_gradient_bytes"] = sum(sizes[name]["gradient_bytes"] for name in layers) / len(layers)
+        extras_static = tuple(sum(sizes[name]["parameter_bytes"] + (sizes[name]["gradient_bytes"] if self.profile["schema_version"]==4 else sizes[name]["parameter_bytes"]) + sizes[name]["adamw_bytes"]
                                   for name in stage if name not in layers)
                               for stage in stage_modules)
         extras_activation = [sum(activation[name] for name in stage if name not in layers) for stage in stage_modules]

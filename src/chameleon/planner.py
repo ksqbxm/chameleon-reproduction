@@ -219,8 +219,85 @@ class Planner:
                         yield DynamicPlan(state.global_batch_size, state.generation, workers, profile_hash,
                                           lengths, batch, layouts, time, memory)
 
+    def paper_best(self, state):
+        """Section IV-A. Minimize each pipeline independently before taking the maximum."""
+        from .partition_search import best_split
+        if state.global_batch_size != self.config.global_batch_size:
+            raise ValueError("state must preserve the configured global batch size")
+        order = tuple(self.estimator.profile["identity"]["module_order"])
+        workers = tuple(sorted(state.workers, key=lambda w:w.worker_id))
+        total, nm = len(workers), self.global_micro_batches
+        cached, best = {}, None
+        # Equation 14 uses the same averaged decoder costs at every stage. Check
+        # each prefix before expanding its remainder choices, including endpoints.
+        mem = self.estimator.profile["steps"][-1]["memory"]["modules"]
+        metrics = self.estimator.profile["metrics"]
+        def static(name):
+            row = mem[name]
+            return row["parameter_bytes"] + row["gradient_bytes"] + row["adamw_bytes"]
+        def activation(name):
+            return max(metrics[f"modules.{name}.saved_activation_bytes"]["samples"])
+        blocks = self.estimator.layer_modules
+        block_state = sum(map(static, blocks)) / len(blocks)
+        block_acts = sum(map(activation, blocks)) / len(blocks)
+        durations = tuple(tuple(metrics[f"modules.{m}.{kind}_s"]["ema"] for kind in ("forward","backward"))
+                          for m in order)
+        def split(pp, batch):
+            key = pp, batch
+            if key not in cached:
+                def fits(i,count):
+                    endpoints = (order[:1] if i==0 else ()) + (order[-2:] if i==pp-1 else ())
+                    saved = sum(map(activation,endpoints)) + (activation("loss_and_runtime") if i==pp-1 else 0)
+                    peak = count*block_state + sum(map(static,endpoints)) + (pp-i)*(count*block_acts+saved)
+                    return peak <= self.memory_capacity_bytes
+                selected = best_split(order,len(blocks),pp,batch,durations,fits,best[0] if best else float("inf"))
+                cached[key] = selected
+            return cached[key]
+        total_state=sum(map(static,order))
+        allowed = tuple(pp for pp in self.r_pp if pp <= len(blocks)+2 and
+                        total_state <= pp*self.memory_capacity_bytes)
+        def length_sets(remaining,slots,minimum):
+            if slots == 0:
+                if remaining == 0:
+                    yield ()
+                return
+            # Try balanced partitions early. Stream all legal alternatives.
+            for length in reversed(allowed):
+                if minimum <= length and length*slots <= remaining <= length+allowed[-1]*(slots-1):
+                    for suffix in length_sets(remaining-length,slots-1,length):
+                        yield (length,*suffix)
+        for dp in self.r_dp:
+            if dp>nm or not allowed:
+                continue
+            for lengths in length_sets(total,dp,allowed[0]):
+                batch = [nm*n//total for n in lengths]
+                for i in range(nm-sum(batch)):
+                    batch[i%dp] += 1
+                batch = repair_zero_partitions(tuple(batch))
+                parts=[]
+                for pp, n in zip(lengths,batch):
+                    part=split(pp,n)
+                    if part is None:
+                        break
+                    parts.append(part)
+                if len(parts)!=dp:
+                    continue
+                time=max(p[0] for p in parts)
+                if best is None or time<best[0]:
+                    best=time,lengths,batch,parts
+        if best is None:
+            raise NoFeasibleDynamicPlanError(("no feasible Section IV-A split in supplied ranges",),None)
+        _,lengths,batch,parts=best
+        layouts=tuple(p[1] for p in parts)
+        return DynamicPlan(state.global_batch_size,state.generation,workers,stable_hash(self.estimator.profile),
+                           lengths,batch,layouts,self.estimator.dynamic_time(layouts,batch,global_micro_batches=nm),
+                           tuple(self.estimator.memory(layout,(self.memory_capacity_bytes,)*len(layout),pipeline=i)
+                                 for i,layout in enumerate(layouts)))
+
     def best_dynamic_plan(self, state: ClusterState) -> DynamicPlan:
         """Minimize estimated post-recovery step time; break exact ties by plan ID."""
+        if getattr(self.config, "family", None) == "qwen3":
+            return self.paper_best(state)
         best, rejected, reasons = None, None, set()
         for plan in self.candidates(state):
             if not plan.feasible:

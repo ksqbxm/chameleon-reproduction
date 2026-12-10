@@ -146,4 +146,4 @@ class DecisionResult:
 
 
 class UnrecoverableStateError(RuntimeError):
-    """No complete parameter/optimizer replica survives for a required module."""
+    """Live training state could not be verified or recovered."""

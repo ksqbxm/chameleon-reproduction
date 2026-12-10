@@ -21,7 +21,7 @@ class StateTensor:
         for value in (self.parameter_name, self.module_id, self.dtype):
             if not isinstance(value, str) or not value.strip():
                 raise ValueError("state tensor names/dtype must be nonempty")
-        if self.kind not in ADAMW_FIELDS:
+        if self.kind not in (*ADAMW_FIELDS, "master"):
             raise ValueError("state tensor must be parameter or standard AdamW state")
         if not isinstance(self.shape, tuple):
             raise ValueError("shape must be a tuple")
@@ -40,24 +40,31 @@ def adamw_inventory(model, optimizer, *, committed_global_step: int) -> tuple[St
     import torch
     from .model import parameter_inventory
 
-    if (not isinstance(optimizer, torch.optim.AdamW)
+    mixed = getattr(model.config, "family", None) == "qwen3" if hasattr(model, "config") else False
+    if mixed:
+        from .mixed_precision import MasterAdam
+        if not isinstance(optimizer, MasterAdam):
+            raise ValueError("Qwen3 requires FP32 master optimizer")
+    if not mixed and (not isinstance(optimizer, torch.optim.AdamW)
             or any(group["amsgrad"] for group in optimizer.param_groups)):
         raise ValueError("state inventory requires standard AdamW with amsgrad=False")
     parameters = dict(model.named_parameters())
     trainable = {p for p in parameters.values() if p.requires_grad}
-    owned = [p for group in optimizer.param_groups for p in group["params"]]
+    owned = list(optimizer.master) if mixed else [p for group in optimizer.param_groups for p in group["params"]]
     if set(owned) != trainable or len(owned) != len(trainable):
         raise ValueError("optimizer must own every trainable parameter exactly once")
     result = []
+    states = optimizer.state
+    fields = (*ADAMW_FIELDS[1:], "master") if mixed else ADAMW_FIELDS[1:]
     for entry in parameter_inventory(model):
         parameter = parameters[entry.name]
-        state = optimizer.state.get(parameter, {})
-        if (set(state) != set(ADAMW_FIELDS[1:])
+        state = states.get(parameter, {})
+        if (set(state) != set(fields)
                 or any(not isinstance(t, torch.Tensor) for t in state.values())
                 or state["step"].shape not in ((), (1,))
                 or state["step"].item() != committed_global_step
-                or any(state[k].shape != parameter.shape or state[k].dtype != parameter.dtype
-                       or state[k].device != parameter.device for k in ADAMW_FIELDS[2:])):
+                or any(state[k].shape != parameter.shape or state[k].dtype != (torch.float32 if mixed else parameter.dtype)
+                       or state[k].device != parameter.device for k in fields if k != "step")):
             raise UnrecoverableStateError(f"incomplete or stale AdamW state: {entry.name}")
         for kind, tensor in (("parameter", parameter), *state.items()):
             result.append(StateTensor(entry.name, entry.module_id, kind, tuple(tensor.shape),
@@ -94,6 +101,10 @@ class StateSourceMap:
         return dict(self.module_sources)[tensor.module_id]
 
 
+class MissingSurvivorSourceError(UnrecoverableStateError):
+    """No surviving worker owns a complete committed replica of a required module."""
+
+
 def build_state_source_map(state: ClusterState, required: tuple[StateTensor, ...],
                            inventories: tuple[WorkerInventory, ...]) -> StateSourceMap:
     """Require one intact parameter/AdamW module replica at the committed safe point."""
@@ -105,9 +116,10 @@ def build_state_source_map(state: ClusterState, required: tuple[StateTensor, ...
         raise ValueError("duplicate required tensor")
     for name in {t.parameter_name for t in required}:
         rows = {t.kind: t for t in required if t.parameter_name == name}
-        if (set(rows) != set(ADAMW_FIELDS) or len({t.module_id for t in rows.values()}) != 1
+        fields = (*ADAMW_FIELDS, "master") if rows.get("parameter") and rows["parameter"].dtype == "torch.bfloat16" else ADAMW_FIELDS
+        if (set(rows) != set(fields) or len({t.module_id for t in rows.values()}) != 1
                 or rows["step"].shape not in ((), (1,))
-                or any(rows[k].shape != rows["parameter"].shape for k in ADAMW_FIELDS[2:])):
+                or any(rows[k].shape != rows["parameter"].shape for k in fields[2:])):
             raise ValueError(f"required inventory lacks complete parameter/AdamW metadata: {name}")
     inventories = tuple(sorted(inventories, key=lambda i: i.worker.worker_id))
     if (len(inventories) != len(state.workers)
@@ -128,5 +140,5 @@ def build_state_source_map(state: ClusterState, required: tuple[StateTensor, ...
         else:
             sources.append((module, peers))
     if missing:
-        raise UnrecoverableStateError("no complete survivor source for " + "; ".join(missing))
+        raise MissingSurvivorSourceError("no complete survivor source for " + "; ".join(missing))
     return StateSourceMap(state, tuple(sorted(required, key=lambda t: t.key)), inventories, tuple(sources))

@@ -355,7 +355,7 @@ def _exchange(topology, rank, group, batches, send, receive, device, dtype, orig
     return incoming, [dict(row, end_s=end) for row in rows]
 
 
-def _reduce_gradients(topology, rank, model, owner_groups, origin):
+def _reduce_gradients(topology, rank, model, owner_groups, origin, optimizer=None, divisor=None):
     """Drain each owner color, then normalize each complete gradient once by B."""
     import torch.distributed as dist
 
@@ -374,25 +374,26 @@ def _reduce_gradients(topology, rank, model, owner_groups, origin):
             if rank not in owners[module]:
                 continue
             for name, parameter in module_parameters[module]:
-                if parameter.grad is None:
+                gradient = optimizer.grads.get(parameter) if hasattr(optimizer, "grads") else parameter.grad
+                if gradient is None:
                     raise RuntimeError(f"missing trainable gradient: {name}")
                 launched = time.monotonic() - origin
-                work = dist.all_reduce(parameter.grad, op=dist.ReduceOp.SUM,
+                work = dist.all_reduce(gradient, op=dist.ReduceOp.SUM,
                                        group=owner_groups[module], async_op=True)
-                pending.append((work, name, parameter, module, launched))
+                pending.append((work, name, gradient, module, launched))
         # Each device owns at most one module in a color and uses one communicator.
         for work, *_ in pending:
             work.wait()
         _synchronize(device)
         completed = time.monotonic() - origin
-        for _, name, parameter, module, launched in pending:
-            parameter.grad.div_(topology.config.global_batch_size)
+        for _, name, gradient, module, launched in pending:
+            gradient.div_(divisor if divisor is not None else topology.config.global_batch_size)
             synced.append(name)
             allreduces.append(dict(parameter=name, module=module, color=color,
                                    owner_ranks=dist.get_process_group_ranks(owner_groups[module]),
                                    device=str(device), backend=dist.get_backend(),
-                                   tensor_bytes=parameter.grad.numel() * parameter.grad.element_size(),
-                                   async_op=True, reduction="SUM", divisor=topology.config.global_batch_size,
+                                   tensor_bytes=gradient.numel() * gradient.element_size(),
+                                   async_op=True, reduction="SUM", divisor=divisor if divisor is not None else topology.config.global_batch_size,
                                    start_s=launched, end_s=completed))
         dist.barrier()
         _synchronize(device)
@@ -422,7 +423,7 @@ def _train_worker_step(topology, rank, model, optimizer, pp_group, owner_groups,
     dist.barrier()
     _synchronize(device)
     start = time.monotonic()
-    trace, communication, graphs, losses = [], [], {}, {}
+    trace, communication, graphs, losses, consumed = [], [], {}, {}, []
     incoming, rows = _exchange(topology, rank, pp_group, batches, None,
                               ("activation", 0, pipeline_ranks[stage - 1], None) if stage else None,
                               device, dtype, origin)
@@ -437,10 +438,12 @@ def _train_worker_step(topology, rank, model, optimizer, pp_group, owner_groups,
                 if op.kind == "forward":
                     batch = (make_batch(batches[mb], model.config, device=device)
                              if stage in (0, depth - 1) else None)
+                    if stage == 0 and hasattr(batch,"witnesses"):
+                        consumed.extend(batch.witnesses)
                     inputs = batch.inputs if stage == 0 else incoming.requires_grad_()
-                    output = model(inputs)
+                    output = model(inputs, batches[mb]) if hasattr(model.config, "family") else model(inputs)
                     if stage == depth - 1:
-                        loss = micro_batch_loss_sum(output, batch.targets)
+                        loss = batch.loss(output, model.config) if hasattr(model.config, "family") else micro_batch_loss_sum(output, batch.targets)
                         losses[mb] = loss.detach()
                         output = loss
                     graphs[mb] = inputs, output
@@ -485,6 +488,8 @@ def _train_worker_step(topology, rank, model, optimizer, pp_group, owner_groups,
               "pipeline_wall_time_s": pipeline_s, "training_wall_time_s": completed_s - (start - origin),
               "optimizer_completed_s": completed_s, "device": str(device),
               "backend": dist.get_backend(), "profile_step": profiler.steps[-1] if profiler else None}
+    if hasattr(model.config,"family"):
+        report["consumed_samples"] = consumed
     _capture_worker_state(model, optimizer, capture_path)
     return report
 
@@ -495,14 +500,25 @@ def _complete_update(topology, rank, model, optimizer, owner_groups, losses, sam
     import torch.distributed as dist
 
     device, dtype = next(model.parameters()).device, next(model.parameters()).dtype
-    synced, allreduces = _reduce_gradients(topology, rank, model, owner_groups, origin)
+    mixed = hasattr(optimizer, "master")
+    if mixed and model.config.per_token:
+        from .eval_data import effective_count
+        ids = range(optimizer.committed_step * model.config.global_batch_size, (optimizer.committed_step+1) * model.config.global_batch_size)
+        divisor = max(1, effective_count(model.config.cache, ids))
+    else:
+        divisor = None
+    synced, allreduces = _reduce_gradients(topology, rank, model, owner_groups, origin, optimizer, divisor)
     loss_sum = torch.stack(losses).sum() if losses else torch.zeros((), device=device, dtype=dtype)
-    global_loss = torch.stack((loss_sum.to(torch.float64),
-                               torch.tensor(sample_count, device=device, dtype=torch.float64)))
+    sum_dtype = torch.float32 if mixed else torch.float64
+    global_loss = torch.stack((loss_sum.to(sum_dtype),
+                               torch.tensor(sample_count, device=device, dtype=sum_dtype)))
     dist.all_reduce(global_loss, op=dist.ReduceOp.SUM)
     if global_loss[1].item() != topology.config.global_batch_size:
         raise RuntimeError("global sample count differs from fixed B")
-    optimizer.step()
+    if mixed:
+        optimizer.update(topology, rank, optimizer.committed_step)
+    else:
+        optimizer.step()
     _synchronize(device)
     return synced, allreduces, global_loss
 
@@ -513,7 +529,7 @@ def _capture_worker_state(model, optimizer, capture_path):
         import torch
         parameters = {name: p for name, p in model.named_parameters() if p.requires_grad}
         torch.save({"parameters": {name: p.detach().cpu().clone() for name, p in parameters.items()},
-                    "gradients": {name: p.grad.detach().cpu().clone() for name, p in parameters.items()},
+                    "gradients": {name: (optimizer.grads[p] if hasattr(optimizer,"grads") else p.grad).detach().cpu().clone() for name, p in parameters.items()},
                     "optimizer_state": {name: {key: value.detach().cpu().clone()
                                                for key, value in optimizer.state[p].items()}
                                         for name, p in parameters.items()}}, capture_path)
@@ -600,14 +616,27 @@ def _runtime_worker(topology, rank, device_kind, backend, dtype_name, store_spec
         owners = topology.module_owners
         rerouting = isinstance(topology, ReroutingTopology)
         pipeline, stage = topology.location(rank)
-        initial = build_initial_model(topology.config)
-        # Meta tensors contain shapes/structure only, never a recoverable parameter value.
-        structure = deepcopy(initial).to(device="meta")
-        model = _to_initial_device(PipelineStage(initial, topology.layouts[pipeline][stage]), device, dtype)
-        del initial
-        optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad),
+        mixed = getattr(topology.config, "family", None) == "qwen3"
+        if mixed:
+            from .qwen import QwenStage
+            from .mixed_precision import MasterAdam
+            structure = None
+            model = QwenStage(topology.config, topology.layouts[pipeline][stage], device, dtype)
+            optimizer = MasterAdam(model, lr, weight_decay)
+        else:
+            initial = build_initial_model(topology.config)
+            # Meta tensors contain shapes/structure only, never a recoverable parameter value.
+            structure = deepcopy(initial).to(device="meta")
+            model = _to_initial_device(PipelineStage(initial, topology.layouts[pipeline][stage]), device, dtype)
+            del initial
+            optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad),
                                      lr=lr, weight_decay=weight_decay, amsgrad=False)
-        _write_reply(connection, directory, rank, "ready", identity, pid=os.getpid(),
+        loaded = {}
+        if mixed and device.type=="cuda" and Path("/proc/self/maps").exists():
+            libraries = {s.split()[-1] for s in Path("/proc/self/maps").read_text().splitlines() if "/" in s}
+            loaded["loaded_libraries"] = sorted(p for p in libraries if any(k in Path(p).name.lower()
+                                                  for k in ("rccl","nccl","amdhip","libhsa","shca")))
+        _write_reply(connection, directory, rank, "ready", identity, pid=os.getpid(), **loaded,
                      parameter_names=[name for name, p in model.named_parameters() if p.requires_grad],
                      groups=specifications, module_owners=owners,
                      parameter_owners={name: dist.get_process_group_ranks(owner_groups[module])
@@ -622,6 +651,7 @@ def _runtime_worker(topology, rank, device_kind, backend, dtype_name, store_spec
                         if rerouting else {}))
         committed = topology.state
         profiler = None
+        _profile_record = None
         while True:
             command = connection.recv_bytes(maxlength=7)
             if command == b"stop":
@@ -629,14 +659,20 @@ def _runtime_worker(topology, rank, device_kind, backend, dtype_name, store_spec
             if command == b"profile":
                 _write_reply(connection, directory, rank, "profile", identity,
                              step_id=committed.committed_global_step,
-                             profile=profiler.snapshot() if profiler else None)
+                             profile=profiler.snapshot() if profiler else _profile_record)
                 continue
             if command == b"inspect":
+                if mixed and device.type=="cuda":
+                    torch.cuda.reset_peak_memory_stats(device)
+                inspected = inspect_live_state(model, optimizer, committed.committed_global_step)
+                if mixed and device.type=="cuda":
+                    inspected["inspection_peak_allocated_bytes"] = torch.cuda.max_memory_allocated(device)
                 _write_reply(connection, directory, rank, "inspect", identity,
-                             step_id=committed.committed_global_step,
-                             **inspect_live_state(model, optimizer, committed.committed_global_step))
+                             step_id=committed.committed_global_step, **inspected)
                 continue
             if command == b"recover":
+                if mixed and device.type=="cuda":
+                    torch.cuda.reset_peak_memory_stats(device)
                 target, manifest, store_path = connection.recv()
                 old_rank, old_identity = rank, identity
                 new_identity = next(w for w in target.ranks if w.worker_id == identity.worker_id)
@@ -670,6 +706,8 @@ def _runtime_worker(topology, rank, device_kind, backend, dtype_name, store_spec
                 _write_reply(connection, directory, old_rank, "staged", old_identity,
                              step_id=committed.committed_global_step, new_worker=asdict(new_identity),
                              pid=os.getpid(), device=str(device), backend=backend,
+                             **(dict(peak_allocated_bytes=torch.cuda.max_memory_allocated(device),
+                                     peak_reserved_bytes=torch.cuda.max_memory_reserved(device)) if mixed and device.type=="cuda" else {}),
                              parameter_names=[name for name, p in candidate.named_parameters() if p.requires_grad],
                              groups=specifications, module_owners=owners,
                              parameter_owners={name: dist.get_process_group_ranks(owner_groups[module])
@@ -698,19 +736,37 @@ def _runtime_worker(topology, rank, device_kind, backend, dtype_name, store_spec
             step_id = committed.committed_global_step + 1
             capture_path = (str(Path(directory) / f"step-{step_id}-rank-{rank}.pt")
                             if capture_state else None)
+            if mixed:
+                if device.type=="cuda":
+                    torch.cuda.reset_peak_memory_stats(device)
+                optimizer.committed_step = committed.committed_global_step
             report = _train_worker_step(topology, rank, model, optimizer, pp_group, owner_groups,
                                         committed, profiler, origin, capture_path)
+            if mixed:
+                with (Path(directory).parent / f"rank-{index}-{identity.worker_id}.jsonl").open("a", encoding="utf-8") as log:
+                    log.write(json.dumps(dict(rank=rank, worker=asdict(identity),generation=identity.generation, sequence=step_id,event="optimizer_complete",attempt=Path(directory).name,monotonic_ns=time.monotonic_ns(),loss=report["loss_global_sum"],sample_count=report["global_sample_count"]))+"\n")
+            if mixed and device.type == "cuda":
+                report.update(peak_allocated_bytes=torch.cuda.max_memory_allocated(device),
+                              peak_reserved_bytes=torch.cuda.max_memory_reserved(device),
+                              free_bytes=torch.cuda.mem_get_info(device)[0])
             _write_reply(connection, directory, rank, "ack", identity, step_id=step_id, **report)
             if connection.recv_bytes(maxlength=7) != b"commit":
                 raise RuntimeError("worker requires controller commit after optimizer acknowledgement")
             committed = replace(committed, committed_global_step=step_id)
-            if profiler is None and not rerouting:
+            if mixed and step_id == 2 and profiler is not None:
+                _profile_record = profiler.snapshot()
+                profiler = None
+            if profiler is None and not rerouting and (not mixed or (step_id == 1 and behavior == "calibrate")):
                 options = (dict(pp_size=topology.pp_size) if isinstance(topology, SymmetricTopology)
                            else dict(pp_size=max(topology.pipeline_lengths), pipeline_lengths=topology.pipeline_lengths))
                 profiler = Profiler(model, optimizer, dp_size=topology.dp_size, rank=rank, **options)
             _write_reply(connection, directory, rank, "safe", identity, step_id=committed.committed_global_step)
     except BaseException as exc:
         try:
+            if getattr(topology.config, "family", None) == "qwen3":
+                write_json_atomic(Path(directory).parent / f"error-rank-{rank}.json", dict(rank=rank,device=str(locals().get("device")),type=type(exc).__name__,
+                    hbm_oom=isinstance(exc, torch.OutOfMemoryError) and device_kind=="cuda" and "cpu" not in str(exc).lower(),
+                    step=locals().get("step_id"), traceback=traceback.format_exc()))
             _write_reply(connection, directory, rank, "error", identity, error=traceback.format_exc(),
                          unrecoverable=isinstance(exc, UnrecoverableStateError))
         except (OSError, EOFError):
@@ -773,11 +829,11 @@ class DistributedRuntime:
         _finite("timeout_s", timeout_s, positive=True)
         _finite("lr", lr, positive=True)
         _finite("weight_decay", weight_decay)
-        if dtype not in ("float64", "float32"):
+        if dtype not in ("float64", "float32") and not (dtype == "bfloat16" and getattr(topology.config, "family", None) == "qwen3"):
             raise ValueError("runtime dtype must be float64 or float32")
-        if behavior not in ("normal", "error", "hang"):
+        if behavior not in ("normal", "error", "hang", "calibrate"):
             raise ValueError("invalid runtime test behavior")
-        if Path(artifact_dir).is_absolute():
+        if Path(artifact_dir).is_absolute() and not getattr(topology.config, "family", None):
             raise ValueError("artifact_dir must be relative to the project working directory")
         if topology.state.committed_global_step != 0:
             raise ValueError("initial runtime cannot initialize already committed training state")
@@ -878,7 +934,7 @@ class DistributedRuntime:
                 connections, processes = self.launcher.spawn(dict(
                     topology=self.topology, device_kind=self.device, backend=self.backend,
                     dtype_name=self.dtype,
-                    store_spec=self.launcher.store_spec(f"generation-{self.topology.state.generation}"),
+                    store_spec=self.launcher.store_spec((self.directory.name+"-" if self.dtype=="bfloat16" else "")+f"generation-{self.topology.state.generation}"),
                     timeout_s=self.timeout_s, origin=self.origin, lr=self.lr,
                     weight_decay=self.weight_decay, behavior=self.behavior,
                     directory=str(self.directory), capture_state=self.capture_state),
@@ -914,7 +970,7 @@ class DistributedRuntime:
                 for batch in report["loss_batches"]:
                     accounting.add_micro_batch(batch["sample_ids"], batch["loss_sum"], sample_count=len(batch["sample_ids"]))
             loss = accounting.report()
-            rtol, atol = ((1e-4, 1e-6) if self.dtype == "float32" else
+            rtol, atol = ((1e-4, 1e-6) if self.dtype in ("float32", "bfloat16") else
                           (1e-7, 1e-9) if self.device == "cuda" else (1e-8, 1e-10))
             if any(report["global_sample_count"] != loss.global_sample_count
                    or not math.isclose(report["loss_global_sum"], loss.loss_global_sum, rel_tol=rtol, abs_tol=atol)
@@ -943,7 +999,10 @@ class DistributedRuntime:
                       "safe_worker_ids": [reply["worker"].worker_id for reply in safe]}
             if self.capture_state:
                 result["snapshots"] = snapshots
-            self.steps.append(result)
+            if self.dtype == "bfloat16":
+                self.steps.append({k:v for k,v in result.items() if k in ("step_id","global_sample_count","loss_global_mean")})
+            else:
+                self.steps.append(result)
             return result
 
     def snapshot_profiles(self):
@@ -1029,9 +1088,11 @@ class DistributedRuntime:
 
     def _build_recovery_state(self, failure, ranks, replies):
         from .decision_center import RecoveryState
-        from .state_sources import build_state_source_map
+        from .state_sources import MissingSurvivorSourceError, build_state_source_map
         if self.state.committed_global_step < 3 or self._required is None:
             raise RuntimeError("recovery requires complete model metadata and at least three committed steps")
+        if not ranks:
+            raise MissingSurvivorSourceError("no surviving workers")
         inventories = self._inventories(replies)
         survivor_state = replace(self.state, workers=tuple(self.topology.ranks[r] for r in ranks))
         build_state_source_map(survivor_state, self._required, inventories)
@@ -1098,7 +1159,7 @@ class DistributedRuntime:
                 self._stores.append(store)
                 store_spec = str(store)
             else:
-                store_spec = self.launcher.store_spec(f"generation-{new_state.generation}")
+                store_spec = self.launcher.store_spec((self.directory.name+"-" if self.dtype=="bfloat16" else "")+f"generation-{new_state.generation}")
             began = time.monotonic()
             for rank in ranks:
                 self.connections[rank].send_bytes(b"recover")

@@ -1,0 +1,128 @@
+"""Public commands for the external SOFT baseline."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from .contracts import stable_hash
+from .eval_config import check_reference_evidence, generate, workload_contract
+from .eval_data import external, read, save
+
+
+def report_groups(soft_root, manifest_path, groups, no_plots):
+    tool=soft_root/"experiments"/"e2e_eval"/"eval.py"
+    manifest=read(manifest_path)
+    output=external(manifest["output_dir"])
+    specs=[read(p) for p in manifest["runs"]]
+    comparison, coverage, layouts = [], [], {}
+    keys=("model_name","world_size","case_id","repeat_id","mode")
+    for name in groups:
+        group=read(name)
+        for skipped in group.get("unmeasured",[]):
+            s=read(skipped["reference_spec"])
+            coverage.append(dict(measurement=None,comparison=False,status="not_run",group=str(name),
+                                 run_id=skipped["run_id"],applicable_intervals_s=[skipped["D"]],
+                                 reason=skipped["reason"],evidence=skipped["evidence"],
+                                 **{k:s[k] for k in keys}))
+        selected=set(group["comparison"])
+        if not selected.issubset(group["attempts"]):
+            raise ValueError(f"comparison contains unrecorded attempts in {name}")
+        for path in group["attempts"]:
+            m=read(path)
+            reference=next((s for s in specs if s["method"]=="soft" and all(s[k]==m[k] for k in keys)
+                            and s["contract"]==m["contract"]),None)
+            if m["method"]!="chameleon" or reference is None:
+                raise ValueError(f"attempt differs from SOFT workload: {path}")
+            included=path in selected
+            coverage.append(dict(measurement=path,comparison=included,group=str(name),
+                                 **{k:m[k] for k in (*keys,"run_id","layout_id","applicable_intervals_s","status")},
+                                 parallel_identity=m["parallel_identity"],error_evidence=m.get("error_evidence"),
+                                 issues=m.get("issues",[]),capacity_trials=[
+                                     {k:r[k] for k in ("layout_id","pp","status","error_evidence","directory","source") if k in r}
+                                     for r in m.get("pp_search",[])]))
+            if included:
+                comparison.append((path,m,reference))
+    save(output/"coverage"/"chameleon-coverage.json",coverage)
+    for path,m,reference in comparison:
+        if m["status"] in ("ok","aborted"):
+            check_reference_evidence(reference,m["evidence_identity"])
+        cohort=stable_hash([workload_contract(m),m["mode"]])
+        if m["layout_id"] is not None and layouts.setdefault(cohort,m["layout_id"])!=m["layout_id"]:
+            raise ValueError(f"inconsistent frozen layout in comparison: {path}")
+    # SOFT simulates every imported row, including any left from previous reports.
+    selected_rows=[m for _,m,_ in comparison]
+    for path in (output/"imports").glob("*.json"):
+        previous=read(path)
+        if previous["method"]=="chameleon" and previous not in selected_rows:
+            raise ValueError(f"existing Chameleon import outside selected comparison: {path}")
+    for path,_,_ in comparison:
+        subprocess.run([sys.executable,str(tool),"import-measurements","--manifest",str(manifest_path),"--input",str(path)],check=True)
+    for sub in ("simulate","report"):
+        subprocess.run([sys.executable,str(tool),sub,"--manifest",str(manifest_path),*(["--no-plots"] if no_plots else [])],check=True)
+
+
+def main(argv):
+    parser=argparse.ArgumentParser(prog="chameleon")
+    commands=parser.add_subparsers(dest="command",required=True)
+    conf=commands.add_parser("eval-config")
+    conf.add_argument("--manifest",required=True)
+    conf.add_argument("--world-size",type=int,choices=(64,128),default=128)
+    conf.add_argument("--model",choices=("8b","14b","32b"))
+    conf.add_argument("--pp-policy",choices=("min-feasible",),default="min-feasible")
+    conf.add_argument("--dry-run",action="store_true")
+    exp=commands.add_parser("eval-export-contract")
+    exp.add_argument("--spec",required=True)
+    exp.add_argument("--soft-root",required=True)
+    run=commands.add_parser("eval")
+    run.add_argument("--config",required=True)
+    run.add_argument("--run-id",required=True)
+    run.add_argument("--cache-dir",required=True)
+    run.add_argument("--after-recovery-oom",type=Path)
+    run.add_argument("--inter-fault-duration-s",type=float)
+    run.add_argument("--faults",type=Path)
+    run.add_argument("--dry-run",action="store_true")
+    for cmd in (conf,exp,run):
+        cmd.add_argument("--output-dir",required=True,type=Path)
+    report=commands.add_parser("eval-report")
+    report.add_argument("--soft-root",type=Path,required=True)
+    report.add_argument("--manifest",type=Path,required=True)
+    report.add_argument("--groups",type=Path,nargs="+",required=True)
+    report.add_argument("--no-plots",action="store_true")
+    args=parser.parse_args(argv)
+    if args.command=="eval-config":
+        matrix=generate(args.manifest,args.world_size,args.model,args.output_dir,args.dry_run)
+        print(json.dumps(matrix))
+    elif args.command=="eval-export-contract":
+        from .eval_data import export_reference
+        print(export_reference(args.spec,args.soft_root,args.output_dir))
+    elif args.command=="eval-report":
+        report_groups(args.soft_root,args.manifest,args.groups,args.no_plots)
+    else:
+        from .cluster import ClusterLauncher
+        from .eval_run import run
+        cfg=read(args.config)
+        row=next((r for r in cfg["matrix"] if r["run_id"]==args.run_id),None)
+        if row is None or args.inter_fault_duration_s not in (None,row["D"]):
+            parser.error("run-id or D does not match generated matrix")
+        out=external(args.output_dir)
+        if args.faults:
+            actual=read(args.faults)["faults"]
+            ref=read(row["reference_spec"])["faults"]
+            if [(r["iteration"],r["kill_ranks"]) for r in actual]!=[(r["iteration"],r["kill_ranks"]) for r in ref]:
+                parser.error("fault file differs from SOFT reference")
+        if args.dry_run:
+            print(json.dumps(dict(**row,output_dir=str(out),nodes=cfg["cluster"]["nodes"])))
+            return 0
+        cluster=cfg["cluster"]
+        launcher=ClusterLauncher(cluster["nodes"],host=os.environ.get("CHAMELEON_CONTROLLER_HOST"),
+             port=cluster["controller_port"],timeout_s=cluster["timeout_s"],artifact_dir=str(out/"control"))
+        try:
+            launcher.start()
+            result=run(args.config,args.run_id,args.cache_dir,out,launcher,args.after_recovery_oom)
+        finally:
+            launcher.close()
+        print(json.dumps({"status":result["status"],"output":str(out)}))
+        return 0 if result["status"]=="ok" else 1
+    return 0

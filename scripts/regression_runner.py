@@ -42,6 +42,7 @@ def matrix(device):
     return (
         _stage("unit", 1 if device == "cuda" else None, "tests/unit"),
         _stage("single-process-integration", 1, *SINGLE_PROCESS),
+        _stage("qwen-runtime", 6, "tests/integration/test_qwen_runtime.py"),
         _stage("environment", 2, "tests/integration/test_environment.py"),
         # The relayed multi-node control path is CPU/Gloo on both runners; see the test module.
         _stage("cluster-launcher", None, "tests/distributed/test_cluster_launcher.py"),
@@ -97,7 +98,7 @@ def _execution_root():
     alias = scratch / "workspace"
     created = subprocess.run(
         ["cmd", "/d", "/c", "mklink", "/J", str(alias), str(ROOT)],
-        text=True,
+        text=True, errors="replace",
         capture_output=True,
         check=False,
     )
@@ -119,7 +120,7 @@ def _run_stage(stage, device, report_dir, execution_root):
         command.extend(("--world-size", str(stage["world_size"])))
     if device == "cuda":
         command.append("--require-gpu")
-    command.append(f"--junitxml={junit.relative_to(ROOT).as_posix()}")
+    command.append(f"--junitxml={junit.as_posix()}")
     print(f"[{stage['name']}] {' '.join(command)}", flush=True)
     started = time.monotonic()
     process = subprocess.Popen(command, cwd=execution_root, stdout=subprocess.PIPE,
@@ -143,17 +144,17 @@ def _run_stage(stage, device, report_dir, execution_root):
         "command": command,
         "exit_code": exit_code,
         "duration_s": time.monotonic() - started,
-        "junit": junit.relative_to(ROOT).as_posix(),
-        "log": log.relative_to(ROOT).as_posix(),
+        "junit": junit.as_posix(),
+        "log": log.as_posix(),
         "counts": counts,
         "passed": passed,
     }
 
 
-def run(device, *, world_size=None, backend=None):
+def run(device, *, world_size=None, backend=None, output_dir=None):
     from chameleon.environment import environment_report, validate_container, validate_device
 
-    report_dir = ROOT / "artifacts" / "test-results"
+    report_dir = Path(output_dir or ROOT / "artifacts" / "test-results")
     report_dir.mkdir(parents=True, exist_ok=True)
     summary_path = report_dir / f"final-{device}-summary.json"
     report = {
@@ -198,7 +199,7 @@ def run(device, *, world_size=None, backend=None):
     finally:
         report["finished_at"] = datetime.now(timezone.utc).isoformat()
         summary_path.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
-        print(f"Final report: {summary_path.relative_to(ROOT).as_posix()}", flush=True)
+        print(f"Final report: {summary_path.as_posix()}", flush=True)
     return 0 if report["status"] == "passed" else 1
 
 

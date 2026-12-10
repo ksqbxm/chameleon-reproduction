@@ -1270,3 +1270,10 @@ bash scripts/launch_dcu.sh 4 configs/dcu_large.json recover-demo -w <NODELIST> -
 profile 必须用与 recover-demo **同一份** config 生成：profile identity 含参数形状与 dtype，`tiny_8gpu`（hidden 4、float64）生成的 profile 无法被 `dcu_large`（hidden 64、float32）加载。`profile` 只起单进程训练 + 2 卡标定，单节点容器内即可跑。`launch_dcu.sh` 要求节点数与 config 的 `cluster.nodes` 一致，仓库只有 4 节点的 `dcu_large.json`；需要 2 节点 16 rank 的中间级时，复制一份把 `nodes` 改为 2、`world_size` 改为 16、`dp_size` 改为 4。
 
 每级判据：报告 JSON 的 `status == "passed"`、`audit.clean == true`、`leaked_pids` 为空、`committed_global_step` 达到配置步数；多节点额外核对 ready 报告里每个 rank 的 `device` 是本机卡号而不是 global rank，且 `audit.nodes` 覆盖每个节点。
+
+
+## 2026-12-10 · 紧凑正式窗口
+
+14b、32b 在每个完整 Transformer block 上执行一次非重入重算，保留各样本的 dropout 随机状态。8b 关闭重算。PP 搜索仍按最小合法切分验证容量，试跑最多 10 步，并受本场景真实样本数限制。报告保存实际完成的试跑步数。
+
+正式矩阵读取 SOFT v3 合同，无故障、单故障、连续四次故障分别运行 8、12、36 步。每段跳过两个普通提交后取末尾 3–5 步，smoke 的原有窗口保持不变。启动 Docker 前在所有节点使用 SOFT 的裸 hy-smi 探测。显存或计算占用非零、缺卡或探测失败均阻止启动。原始表保留在外部运行目录。当前验证使用 CPU 和合成故障证据，尚无对应 DCU 真机吞吐或显存实测。

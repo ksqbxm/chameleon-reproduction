@@ -3,9 +3,9 @@ from itertools import combinations
 import pytest
 import torch
 import torch.nn.functional as F
-
 from chameleon.eval_config import candidates, layout_costs, partition
-from chameleon.eval_data import arrays, cache_batch, effective_count, write_cache
+from chameleon.eval_data import (arrays, cache_batch, effective_count,
+                                 write_cache)
 from chameleon.eval_run import stages
 from chameleon.model import model_module_order
 from chameleon.qwen import QwenConfig, QwenStage
@@ -88,6 +88,7 @@ def test_32b_metadata_without_materializing_weights():
 
 def test_transfer_coloring_matches_explicit_conflict_graph():
     import random
+
     from chameleon.coloring import conflict_graph, dsatur, transfer_rounds
     for seed in range(8):
         rng=random.Random(seed)
@@ -96,12 +97,13 @@ def test_transfer_coloring_matches_explicit_conflict_graph():
 
 
 def test_first_post_recovery_step_excluded():
-    rows=[dict(stage=int(i>10),recovery=i==11,iteration=i,duration_s=i,samples=8,tokens=40,
+    rows=[dict(stage=int(i>10),recovery=i==11,iteration=i,compute_s=None if i==11 else i,samples=8,tokens=40,
                peak_allocated_bytes=None) for i in range(1,22)]
     before,after=stages(rows,[{}])
     assert before["t_s"]==8 and after["t_s"]==19
-    assert after["window_iterations"]==list(range(12,22))
-    assert stages(rows[:-1],[{}])[1]["t_s"] is None
+    assert after["window_iterations"]==list(range(17,22))
+    assert stages(rows[:15],[{}])[1]["t_s"] is None
+    assert stages(rows[:16],[{}])[1]["window_iterations"]==[14,15,16]
 
 
 
@@ -132,8 +134,9 @@ def test_interrupted_export_is_retryable_and_published_cache_is_immutable(tmp_pa
 
 def test_node_capacity_checks_every_byte_even_if_manifests_are_identical(tmp_path):
     import shutil
+
     from chameleon.cluster import NodeAgent
-    from chameleon.eval_data import save,file_hash,KEYS
+    from chameleon.eval_data import KEYS, file_hash, save
     first,second=tmp_path/"node0",tmp_path/"node1"
     first.mkdir()
     for k in KEYS:
@@ -145,3 +148,34 @@ def test_node_capacity_checks_every_byte_even_if_manifests_are_identical(tmp_pat
     assert agent.handle(dict(command="capacity",cache_dir=first))[0]["cache_manifest_sha256"]==file_hash(second/"cache.json")
     with pytest.raises(ValueError,match="labels cache file hash mismatch"):
         agent.handle(dict(command="capacity",cache_dir=second))
+
+
+def test_full_block_recompute_preserves_dropout_and_gradients(monkeypatch):
+    from dataclasses import replace
+
+    import chameleon.qwen as qwen
+
+    config = replace(small(), dropout=0.2)
+    order = model_module_order(config)
+    tokens = torch.tensor([[1, 2, 3, 4, 5]])
+    calls = []
+    original = qwen.checkpoint
+
+    def check(block, *args, **kw):
+        calls.append(block.__self__)
+        return original(block, *args, **kw)
+
+    monkeypatch.setattr(qwen, "checkpoint", check)
+    plain = QwenStage(config, order, "cpu", torch.float32)
+    full = QwenStage(replace(config, recompute=True), order, "cpu", torch.float32)
+    for m in (plain, full):
+        m.zero_grad()
+        y = m(tokens, [13])
+        y.sum().backward()
+        if m is plain:
+            expected = y.detach()
+        else:
+            torch.testing.assert_close(y, expected)
+    assert calls == list(full.blocks.values())
+    for a, b in zip(plain.parameters(), full.parameters()):
+        torch.testing.assert_close(a.grad,b.grad)

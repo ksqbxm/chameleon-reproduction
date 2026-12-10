@@ -157,6 +157,7 @@ def _build_reference(spec, spec_dir, root, out):
     from entrypoint import fingerprint_inputs
     fields = ("num_layers hidden_size ffn_hidden_size num_attention_heads num_query_groups kv_channels "
               "padded_vocab_size layernorm_epsilon attention_dropout hidden_dropout global_batch_size seed "
+              "recompute_granularity recompute_method recompute_num_layers "
               "eod_mask_loss reset_position_ids reset_attention_mask init_method_std fp16 bf16 "
               "accumulate_allreduce_grads_in_fp32 main_params_dtype main_grads_dtype exp_avg_dtype exp_avg_sq_dtype").split()
     evidence = dict(input_sha256=fingerprint_inputs(), effective_model={k:str(getattr(args,k,None)) for k in fields},

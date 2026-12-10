@@ -12,33 +12,38 @@ IMAGE = "42.228.13.241:5000/jenkins/model_test_env/megatron:0.19.2-ubuntu22.04-d
 
 def validate_spec(s):
     c, m, name, w = s["contract"], s["model"], s["model_name"], s["world_size"]
-    if name not in MODELS or w not in (64,128) or s["method"] != "soft" or s["schema_version"] != 2:
-        raise ValueError("expected a schema v2 SOFT reference spec for 64/128 devices")
+    if name not in MODELS or w not in (64,128) or s["method"] != "soft" or s["schema_version"] != 3:
+        raise ValueError("expected a schema v3 SOFT reference spec for 64/128 devices")
     if tuple(m[k] for k in ("layers","hidden","ffn","heads")) != MODELS[name] or (m["groups"],m["kv"]) != (8,128):
         raise ValueError("reference model dimensions differ from agreed workload")
     expected = dict(model={k:m[k] for k in ("layers","hidden","ffn","heads","groups","kv")}, model_name=name,
                     world_size=w, gbs=w//2 if name=="32b" else w, mbs=1, seq_length=2048, dtype="bf16",
                     seed=s["seed"], tokenizer="/public/home/qianyj1/yuhui/models/Qwen3-8B",
                     data_path="/public/home/qianyj1/yuhui/data/qwen-alpaca/alpaca_text_document",split="98,1,1",
-                    recompute=s["recompute"],fault_trace_hash=stable_hash(s["faults"]),
-                    measurement_semantics="committed-batch-v2",
+                    recompute=dict(granularity="full",method="uniform",num_layers=1) if name!="8b" else None,
+                    steady_window=dict(skip=2,take_last=5,minimum=3) if s["mode"]=="formal" else None,fault_trace_hash=stable_hash(s["faults"]),
+                    measurement_semantics="compact-committed-batch-v3",
                     optimizer=dict(name="adam",lr=1e-5,min_lr=1e-6,betas=[.9,.999],eps=1e-8,weight_decay=.01,
                                    clip_grad=1,decay="cosine",warmup_iters=0,init_std=.02,hidden_dropout=.1,attention_dropout=.1),
                     architecture=dict(position="rope",rotary_base=1000000,attention="GQA",activation="swiglu",
                                       normalization="RMSNorm",qk_layernorm=True,bias_linear=False,tied_embeddings=False,
                                       attention_softmax_in_fp32=True))
-    diffs = sorted(k for k in set(expected)|set(c) if c.get(k)!=expected.get(k))
+    diffs = sorted(expected.keys() ^ c.keys() | {k for k in expected.keys() & c.keys() if expected[k] != c[k]})
     if diffs or s["gbs"] != expected["gbs"] or s["image"] != IMAGE:
         raise ValueError(f"reference workload mismatch: {diffs or ['gbs/image']}")
-    if (m["tp"],m["pp"])!=((8 if name=="32b" else 4),4) or type(s["recompute"]) is not bool or (name!="32b" and s["recompute"]):
-        raise ValueError("reference parallel preset or selective recompute mismatch")
+    if (m["tp"],m["pp"])!=((8 if name=="32b" else 4),4) or type(s["recompute"]) is not bool or s["recompute"] != (name!="8b"):
+        raise ValueError("reference parallel preset or full recompute mismatch")
     case, mode, events = s["case_id"], s["mode"], s["faults"]
     if mode not in ("formal","smoke") or case not in (*FIXED,"no_fault","continuous4"):
         raise ValueError("unknown case or mode")
-    times = [30,50,70,90] if mode=="formal" else [3,7,11,15]
+    times = [6,14,22,30] if mode=="formal" else [3,7,11,15]
     times = times if case=="continuous4" else times[:int(case!="no_fault")]
-    if [e["iteration"] for e in events] != times or s["train_iters"] < (times[-1]+1 if times else 10):
+    formal = mode == "formal"
+    end = times[-1] + (6 if formal else 11) if times else (8 if formal else 20)
+    if [e["iteration"] for e in events] != times or s["train_iters"] != end:
         raise ValueError("reference fault boundaries or training horizon mismatch")
+    if s["checkpoint_interval"] != (4 if formal else 2):
+        raise ValueError("reference checkpoint interval mismatch")
     seen = set()
     for i,e in enumerate(events):
         ranks=e["kill_ranks"]
@@ -96,8 +101,8 @@ def layout_costs(c):
         if name.startswith("blocks."):
             activation = 2*s*(5*h+3*c.ffn+2*c.groups*c.kv+2*c.num_heads*c.kv)
             attention = 4*c.num_heads*s*s
-            activation += 0 if c.recompute else attention
-            temporary = attention + 2*s*c.ffn
+            temporary = attention + activation if c.recompute else attention + 2*s*c.ffn
+            activation = 2*s*h if c.recompute else activation + attention
         else:
             activation = s*(4*c.vocab_size if name=="lm_head" else 2*h)
             temporary = activation

@@ -10,8 +10,8 @@ from chameleon.qwen import QwenConfig
 
 def test_capacity_oom_frozen_cohort_and_recovery_retest(tmp_path, monkeypatch):
     root=tmp_path/"matrix"
-    spec=dict(schema_version=2,model_name="8b",world_size=64,case_id="single_gpu",repeat_id=0,mode="formal",seed=1234,
-              fault_seed=1234,contract={"recompute":False},recompute=False,image="fixture",env={},faults=[],output_dir=str(tmp_path/"reference"))
+    spec=dict(schema_version=3,model_name="8b",world_size=64,case_id="no_fault",train_iters=8,repeat_id=0,mode="formal",seed=1234,
+              fault_seed=1234,contract={"recompute":None},recompute=False,image="fixture",env={},faults=[],output_dir=str(tmp_path/"reference"))
     source=tmp_path/"ref.json"
     save(source,spec)
     cfg=tmp_path/"config.json"
@@ -50,7 +50,7 @@ def test_capacity_oom_frozen_cohort_and_recovery_retest(tmp_path, monkeypatch):
     def execute(name,after=None):
         return eval_run.run(cfg,"row",tmp_path,tmp_path/name,launcher,after)
     first=execute("first")
-    assert first["status"]=="ok" and attempts==[1,2] and first["pp_search"][-1]["ordinary_steps"]==10
+    assert first["status"]=="ok" and attempts==[1,2] and first["pp_search"][-1]["ordinary_steps"]==8
     assert first["config_id"]==first["layout_id"]==first["pp_search"][-1]["layout_id"]==read(first["layout_evidence"])["layout_id"]
     again=execute("again")
     assert again["config_id"]==first["config_id"] and attempts==[1,2]

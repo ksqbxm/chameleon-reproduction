@@ -1,24 +1,26 @@
 """Chameleon measurement runner. Only the controller clock measures cross-rank pauses."""
-from concurrent.futures import ThreadPoolExecutor
 import csv
-from dataclasses import asdict
 import json
 import os
-from pathlib import Path
 import statistics
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
+from pathlib import Path
 
 from .contracts import ClusterState, FailureEvent, WorkerIdentity, stable_hash
 from .decision_center import DecisionCenter, NoUsablePolicyError
-from .eval_config import candidates, check_reference_evidence, intervals, layout_costs, layout_group, validate_spec
+from .eval_config import (candidates, check_reference_evidence, intervals,
+                          layout_costs, layout_group, validate_spec)
 from .eval_data import KEYS, arrays, effective_count, external, read, save
 from .eval_profile import compose
+from .eval_record import measurement_header
 from .plan_cache import PlanCache
-from .state_sources import MissingSurvivorSourceError
 from .qwen import QwenConfig
 from .runtime import DistributedRuntime, SymmetricTopology
+from .state_sources import MissingSurvivorSourceError
 
 
 def load_workload(spec, directory):
@@ -46,6 +48,8 @@ def load_workload(spec, directory):
     m=spec["model"]
     required=dict(num_layers=m["layers"],hidden_size=m["hidden"],ffn_hidden_size=m["ffn"],
                   num_attention_heads=m["heads"],num_query_groups=m["groups"],kv_channels=m["kv"],
+                  recompute_granularity="full" if spec["recompute"] else None,
+                  recompute_method="uniform" if spec["recompute"] else None,recompute_num_layers=1 if spec["recompute"] else None,
                   seed=spec["seed"],global_batch_size=spec["gbs"],bf16=True,fp16=False,
                   accumulate_allreduce_grads_in_fp32=True, reset_position_ids=False,reset_attention_mask=False,
                   init_method_std=.02,hidden_dropout=.1,attention_dropout=.1)
@@ -76,10 +80,12 @@ def runtime(config, layout, root, device, launcher, profile=False):
 def stages(steps, recs, smoke=False):
     out=[]
     for index in range(len(recs)+1):
-        ordinary=[s for s in steps if s["stage"]==index and not s["recovery"]]
-        sample=ordinary[5:10] if len(ordinary)>=10 else ordinary if smoke else []
-        out.append(dict(stage=index,valid_steps=len(ordinary),window_iterations=[r["iteration"] for r in ordinary[:10]],
-                        t_s=statistics.mean(r["duration_s"] for r in sample) if sample else None,
+        ordinary=[s for s in steps if s["stage"]==index and s["compute_s"] is not None]
+        sample = (ordinary[5:10] if len(ordinary) >= 10 else ordinary) if smoke else ordinary[2:][-5:]
+        if not smoke and len(sample) < 3:
+            sample = []
+        out.append(dict(stage=index,valid_steps=len(ordinary),window_iterations=[r["iteration"] for r in sample],
+                        t_s=statistics.mean(r["compute_s"] for r in sample) if sample else None,
                         effective_tokens_per_sample=sum(r["tokens"] for r in sample)/sum(r["samples"] for r in sample) if sample else None,
                         measured_samples=sum(r["samples"] for r in sample),measured_tokens=sum(r["tokens"] for r in sample),
                         peak_reserved_bytes=max((r.get("peak_reserved_bytes",0) for r in ordinary),default=None),
@@ -130,7 +136,7 @@ def measure(rt, spec, D, profile, budget, root, result):
                 reply=rt.train_step()
                 now=start()
                 consumed=sorted(s for r in reply["reports"] for s in r["consumed_samples"])
-                if [s[0] for s in consumed]!=reply["sample_ids"]:
+                if len(consumed)!=spec["gbs"] or reply["global_sample_count"]!=spec["gbs"] or [s[0] for s in consumed]!=reply["sample_ids"]:
                     raise ValueError("forward samples disagree with committed progress")
                 anchors=result.get("evidence_identity",{}).get("sample_anchors",{})
                 if any(str(i) in anchors and digest!=anchors[str(i)] for i,n,digest in consumed):
@@ -139,8 +145,9 @@ def measure(rt, spec, D, profile, budget, root, result):
                 peaks=[r["peak_allocated_bytes"] for r in reply["reports"] if "peak_allocated_bytes" in r]
                 tokens=sum(n for i,n,digest in consumed)
                 loss=reply["loss_global_sum"]/max(1,tokens) if rt.topology.config.per_token else reply["loss_global_mean"]
+                wall = (now - previous) / 1e9
                 row=dict(iteration=iteration,stage=stage,samples=reply["global_sample_count"],loss=loss,
-                         duration_s=(now-previous)/1e9,tokens=tokens,
+                         commit_interval_s=wall,compute_s=wall if pending is None else None,tokens=tokens,
                          highwater=iteration*spec["gbs"],recovery=pending is not None,peak_allocated_bytes=max(peaks,default=None),
                          peak_reserved_bytes=max((r.get("peak_reserved_bytes",0) for r in reply["reports"]),default=0))
                 steps.append(row)
@@ -185,6 +192,7 @@ def measure(rt, spec, D, profile, budget, root, result):
                     import resource
                     rec["controller_process_peak_rss_bytes"]=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss*1024
                 emit("fault_start",event_id=event["event_id"],physical_ranks=event["kill_ranks"])
+                kill_start=start()
                 for w,p in pairs:
                     p.kill()
                 rec["kills"]=[]
@@ -193,6 +201,7 @@ def measure(rt, spec, D, profile, budget, root, result):
                     if p.is_alive() or p.exitcode in (None,0):
                         raise RuntimeError("physical target failed to exit")
                     rec["kills"].append(dict(worker=w.worker_id,node=getattr(p,"node",None),pid=p.pid,exitcode=p.exitcode))
+                rec["detection_s"]=(start()-kill_start)/1e9
                 try:
                     check=start()
                     state=rt.recovery_state(failure)
@@ -223,6 +232,50 @@ def measure(rt, spec, D, profile, budget, root, result):
         for i,r in enumerate(records):
             if r.get("recovery_credit_steps")==1 and result["stages"][i+1]["t_s"]:
                 r["net_s"]=max(0.,r["wall_s"]-result["stages"][i+1]["t_s"])
+        result["steps"] = steps
+        alive = set(range(spec["world_size"]))
+        active = spec["world_size"]
+        for i, s in enumerate(result["stages"]):
+            if i:
+                r = records[i - 1]
+                alive.difference_update(r["failed_ranks"])
+                active = len(r["active_ranks"]) if r.get("active_ranks") is not None else None
+            rows = [x for x in steps if x["stage"] == i]
+            s.update(
+                initial_gpus=spec["world_size"],
+                alive_gpus=len(alive),
+                active_gpus=active,
+                gbs=spec["gbs"],
+                gbs_consistent=all(x["samples"] == spec["gbs"] for x in rows) if rows else None,
+                gpu_retention_ratio=active / len(alive) if active is not None and alive else None,
+                active_fraction_of_initial=active / spec["world_size"] if active is not None else None,
+            )
+            for x in rows:
+                x.update(
+                    tokens_per_s=x["samples"] * spec["contract"]["seq_length"] / x["commit_interval_s"],
+                    effective_tokens_per_s=x["tokens"] / x["commit_interval_s"],
+                    effective_tokens_per_s_alive_gpu=x["tokens"] / x["commit_interval_s"] / len(alive),
+                )
+        for r in records:
+            r.update(
+                detection_s=r.get("detection_s"),
+                decision_s=r.get("decision_s"),
+                comm_rebuild_s=(
+                    r["actual_group_rebuild_s"] + r["actual_training_group_install_s"]
+                    if "actual_group_rebuild_s" in r and "actual_training_group_install_s" in r
+                    else None
+                ),
+                state_transfer_s=r.get("actual_transfer_validation_s"),
+                restart_init_s=None,
+                rollback_loss_s=r.get("rollback_s"),
+                phases_disjoint=True,
+                phase_sources=dict(
+                    detection_s="kill to confirmed exit",
+                    decision_s="controller policy selection",
+                    comm_rebuild_s="group rebuild plus training group install",
+                    state_transfer_s="transfer including validation",
+                ),
+            )
         result["resource_audit"]=rt.audit
         with (logs/"steps.csv").open("w",newline="",encoding="utf-8") as stream:
             if steps:
@@ -248,11 +301,7 @@ def run(config_path, run_id, cache_dir, output, launcher, after_oom=None):
     root.mkdir(parents=True,exist_ok=True)
     with (root/"manifest.json").open("x",encoding="utf-8") as f:
         json.dump(dict(run_id=run_id,reference=row),f)
-    result=dict(schema_version=spec["schema_version"],method="chameleon",status="blocked",run_id=run_id,contract=spec["contract"],
-                parallel_identity={"tp":1,"pp":None},applicable_intervals_s=[row["D"]],checkpoint_interval=1,
-                config_id=run_id,layout_id=None,progress_highwater=0,stages=[],issues=[],source_run=str(root),
-                recoveries=[],
-                **{k:spec[k] for k in ("model_name","world_size","case_id","repeat_id","mode","seed","fault_seed")})
+    result=measurement_header(spec,row,root)
     attempts=[]
     phase="preflight"
     try:
@@ -294,7 +343,7 @@ def run(config_path, run_id, cache_dir, output, launcher, after_oom=None):
             old=read(after_oom)
             if (old["status"]!="oom" or old["error_evidence"]["stage"]!="recovery" or
                 old.get("layout_group")!=group or
-                old["contract"]["recompute"]!=spec["recompute"]):
+                old["contract"]["recompute"]!=spec["contract"]["recompute"]):
                 raise ValueError("larger PP requires measured recovery OOM from this configuration")
             minimum=old["parallel_identity"]["pp"]+1
             result["retest_group_after_recovery_oom"]=str(after_oom)
@@ -325,14 +374,14 @@ def run(config_path, run_id, cache_dir, output, launcher, after_oom=None):
             try:
                 with trial:
                     timing=[]
-                    for i in range(10):
+                    for i in range(min(10, spec["train_iters"])):
                         t=time.monotonic()
                         step=trial.train_step()
                         tokens=effective_count(c.cache,step["sample_ids"]) if c.per_token else None
                         loss=step["loss_global_sum"]/max(1,tokens) if c.per_token else step["loss_global_mean"]
                         timing.append(dict(step=i+1,time_s=time.monotonic()-t,loss=loss,samples=step["global_sample_count"],
                                            devices=[{k:r[k] for k in ("device","peak_allocated_bytes","peak_reserved_bytes","free_bytes")} for r in step["reports"]]))
-                choice.update(status="ok",ordinary_steps=10,training=timing,resource_audit=trial.audit)
+                choice.update(status="ok",ordinary_steps=len(timing),training=timing,resource_audit=trial.audit)
                 save(root/"calibration"/"pp-search.json",attempts)
                 candidate=dict(pp=choice["pp"],layout_id=choice["layout_id"],stage_modules=choice["stage_modules"],source=str(root/"calibration"/"pp-search.json"))
                 proof=freeze_dir/(root.name+"-"+str(os.getpid())+"-"+str(time.time_ns())+".tmp.json")

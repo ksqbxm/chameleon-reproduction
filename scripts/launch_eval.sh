@@ -48,9 +48,15 @@ PY
 )
 [[ ${settings[0]} == "$nodes" ]]
 port=${settings[1]} timeout=${settings[2]}
+probe=("${PYTHON:-python3}" "${SOFT_REPO:-$repo/../SOFT}/experiments/e2e_eval/preflight.py" "$job" "$hosts" "$nodes" "$out")
 if ((dry)); then
+    "${probe[@]}" --dry-run
     ip=${ip:-'<node0-eno1>'}
 else
+    if ! "${probe[@]}"; then
+        "${PYTHON:-python3}" "$repo/src/chameleon/eval_record.py" "$config" "$run_id" "$out"
+        exit 1
+    fi
     mapfile -t ordered < <(scontrol show hostnames "$hosts")
     [[ ${#ordered[@]} -eq $nodes ]]
     if [[ -z "$ip" ]]; then

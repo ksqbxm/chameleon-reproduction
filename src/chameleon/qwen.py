@@ -65,7 +65,7 @@ class Attention(nn.Module):
             return linear(x).reshape(*x.shape[:2], -1, self.c.kv).transpose(1, 2)
         q, k = self.rotate(self.q_norm(heads(self.q))), self.rotate(self.k_norm(heads(self.k)))
         v = heads(self.v)
-        out = checkpoint(self.core, q, k, v, use_reentrant=False) if self.c.recompute else self.core(q,k,v)
+        out = self.core(q,k,v)
         return self.o(out.transpose(1, 2).reshape(*x.shape[:2], -1))
 
 
@@ -81,6 +81,11 @@ class Block(nn.Module):
         self.down = nn.Linear(c.ffn, c.hidden_size, bias=False)
 
     def forward(self, x):
+        if self.training and self.c.recompute:
+            return checkpoint(self._block, x, use_reentrant=False)
+        return self._block(x)
+
+    def _block(self, x):
         x = x + F.dropout(self.attention(self.input_norm(x)), self.c.dropout, self.training)
         h = self.post_norm(x)
         return x + F.dropout(self.down(F.silu(self.gate(h)) * self.up(h)), self.c.dropout, self.training)

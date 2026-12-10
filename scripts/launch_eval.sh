@@ -67,7 +67,7 @@ fi
 envs=()
 for setting in "${settings[@]:3}"; do envs+=(-e "$setting"); done
 cmd=(srun --jobid="$job" --overlap --kill-on-bad-exit=1 -w "$hosts" -N "$nodes" --ntasks-per-node=1
-     bash -c 'idx=$SLURM_NODEID; exec docker run --rm --init -e "CHAMELEON_NODE_INDEX=$idx" -e "CHAMELEON_NODE_HOST=${SLURMD_NODENAME:-$(hostname)}" "$@"' bash
+     bash -c 'idx=$SLURM_NODEID; wrapper=$1; shift; exec bash "$wrapper" --rm --init -e "CHAMELEON_NODE_INDEX=$idx" -e "CHAMELEON_NODE_HOST=${SLURMD_NODENAME:-$(hostname)}" "$@"' bash "$repo/scripts/run_owned_container.sh"
      --network=host --ipc=host --shm-size=64G --privileged --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
      --ulimit memlock=-1:-1 --device=/dev/kfd --device=/dev/mkfd --device=/dev/dri --group-add video --group-add render
      -v /opt/hyhal:/opt/hyhal:ro -v /public/home/qianyj1:/public/home/qianyj1 -v "$repo:$repo:ro" -w "$repo"

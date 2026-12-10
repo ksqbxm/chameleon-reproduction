@@ -94,7 +94,8 @@ echo "launch_dcu.sh: controller $HEAD_IP:$PORT on $NODE0, $NODES agents on $NODE
 
 # memlock=-1 and --privileged are required for RDMA registration and /dev/kfd access.
 # --init: python as PID 1 would ignore SIGTERM and never reap orphans, so containers outlive srun.
-DOCKER_OPTS=(run --rm --init --network=host --ipc=host --privileged
+wrapper="$(cd "$(dirname "$0")" && pwd)/run_owned_container.sh"
+DOCKER_OPTS=(--rm --init --network=host --ipc=host --privileged
     --shm-size=64G --ulimit memlock=-1:-1
     --group-add video --group-add render
     --device=/dev/kfd --device=/dev/mkfd --device=/dev/dri
@@ -113,22 +114,25 @@ ENV_OPTS=(
     -e CHAMELEON_CONTROLLER_HOST="$HEAD_IP"
     -e PYTHONPATH="$PWD/src")
 
-# Agents retry the controller connection, so the launch order does not matter.
-srun "${SRUN_OPTS[@]}" -N "$NODES" --ntasks-per-node=1 -w "$NODELIST" \
-    docker "${DOCKER_OPTS[@]}" "${ENV_OPTS[@]}" "$IMAGE" \
+# The only background jobs in this shell are its own two Slurm steps. Install
+# the traps before starting either one, including the interval before $! is saved.
+stop_steps() {
+    local pid
+    for pid in $(jobs -pr); do kill "$pid" 2>/dev/null || true; done
+}
+trap stop_steps EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+srun "${SRUN_OPTS[@]}" --kill-on-bad-exit=1 -N "$NODES" --ntasks-per-node=1 -w "$NODELIST" \
+    bash "$wrapper" "${DOCKER_OPTS[@]}" "${ENV_OPTS[@]}" "$IMAGE" \
     python -m chameleon.cluster --controller "$HEAD_IP:$PORT" \
         --artifact-dir "$ARTIFACT_DIR" --timeout-s "$TIMEOUT" &
-AGENTS=$!
-trap 'kill "$AGENTS" 2>/dev/null || true' EXIT
+agents=$!
 
-set +e
 srun "${SRUN_OPTS[@]}" -N1 -n1 -w "$NODE0" \
-    docker "${DOCKER_OPTS[@]}" "${ENV_OPTS[@]}" "$IMAGE" \
-    python -m chameleon "$COMMAND" --config "$CONFIG" "${EXTRA[@]+"${EXTRA[@]}"}"
-STATUS=$?
-set -e
-
-# A controller that failed before shutting the agents down would leave them waiting until timeout.
-[ "$STATUS" -eq 0 ] || kill "$AGENTS" 2>/dev/null || true
-wait "$AGENTS" || true
-exit "$STATUS"
+    bash "$wrapper" "${DOCKER_OPTS[@]}" "${ENV_OPTS[@]}" "$IMAGE" \
+    python -m chameleon "$COMMAND" --config "$CONFIG" "${EXTRA[@]+"${EXTRA[@]}"}" &
+controller=$!
+wait "$controller"
+wait "$agents"

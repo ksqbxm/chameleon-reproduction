@@ -68,7 +68,7 @@ def main(argv):
     commands=parser.add_subparsers(dest="command",required=True)
     conf=commands.add_parser("eval-config")
     conf.add_argument("--manifest",required=True)
-    conf.add_argument("--world-size",type=int,choices=(64,128),default=128)
+    conf.add_argument("--world-size",type=int,choices=(64,128,256),default=128)
     conf.add_argument("--model",choices=("8b","14b","32b"))
     conf.add_argument("--pp-policy",choices=("min-feasible",),default="min-feasible")
     conf.add_argument("--dry-run",action="store_true")

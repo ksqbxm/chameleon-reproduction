@@ -18,12 +18,23 @@ def check(soft,root):
         p=subprocess.run([sys.executable,str(tool),*map(str,args)],capture_output=True,text=True,encoding="utf8")
         if (p.returncode==0)!=valid:
             raise AssertionError(p.stdout+p.stderr)
-    for world in (128,64):
+    for world in (64,128,256):
         out=root/f"soft{world}"
         call("generate","--world-size",world,"--method","soft","--output-dir",out)
         manifest=out/"manifest.json"
         matrix=generate(manifest,world,None,root/f"chameleon{world}",True)
         assert len(matrix["matrix"])==63
+        # A foreign run must not silently disappear from a formal comparison.
+        mixed=read(manifest)
+        foreign=root/"foreign.json"
+        save(foreign,dict(read(mixed["runs"][0]),world_size=32))
+        save(root/"mixed.json",dict(mixed,runs=[*mixed["runs"],str(foreign)]))
+        try:
+            generate(root/"mixed.json",world,None,root/"mixed-out",True)
+        except ValueError as error:
+            assert "world size" in str(error)
+        else:
+            raise AssertionError("accepted a mixed-world manifest")
         # A login node only needs the standard library to export a blocked probe.
         probe_run = root / f"blocked{world}"
         row = matrix["matrix"][0]
@@ -53,7 +64,7 @@ def check(soft,root):
                       recoveries=[dict(event_id=0,iteration=6,failed_ranks=[13],active_ranks=[r for r in range(world) if r!=13],wall_s=6,net_s=4,rollback_s=0,recovery_credit_steps=1)],
                       **{k:s[k] for k in ("model_name","case_id","repeat_id","world_size","mode","config_id")})
             save(Path(s["output_dir"])/"measurements"/"measurements.json",dict(base,method="soft",
-                 parallel_identity=dict(tp=4,pp=4,dp=world//16,recompute=True)))
+                 parallel_identity=dict(tp=s["model"]["tp"],pp=s["model"]["pp"],dp=s["gbs"]//16,recompute=True)))
             item=dict(base,method="chameleon",parallel_identity=dict(tp=1,pp=16,dp=world//16,recompute=True),
                       applicable_intervals_s=[1800],run_id=f"fixture-r{repeat}",layout_id="fixture-layout",config_id="fixture-layout")
             inp=root/"fixture.json"
@@ -109,13 +120,13 @@ def check(soft,root):
         rows=read(out/"simulation"/"results.json")["rows"]
         rows=[r for r in rows if r["method"]=="chameleon" and r["accounting"]=="with_checkpoint_saves"]
         good=[r for r in rows if r["status"]=="ok" and r["interval_s"]==1800]
-        assert len(good)==3 and all(r["samples_per_s"]==898*world/1800 for r in good)
-        assert all(r["effective_tokens_per_s"]==898*world*100/1800 for r in good)
+        assert len(good)==3 and all(r["samples_per_s"]==898*s["gbs"]/1800 for r in good)
+        assert all(r["effective_tokens_per_s"]==898*s["gbs"]*100/1800 for r in good)
         assert any(r["status"]=="oom" and r["samples_per_s"] is None for r in rows)
         assert any(r["status"]=="aborted" and r["samples_per_s"]==0 for r in rows)
         assert any(r["status"]=="missing_D_measurement" for r in rows)
         assert list((out/"figures").glob("*.png")) and list((out/"figures").glob("*.pdf"))
-    print("64/128 matrices and SOFT import, simulation, report fixtures passed")
+    print("64/128/256 matrices and SOFT import, simulation, report fixtures passed")
 
 
 if __name__=="__main__":

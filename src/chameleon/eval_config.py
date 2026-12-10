@@ -12,12 +12,13 @@ IMAGE = "42.228.13.241:5000/jenkins/model_test_env/megatron:0.19.2-ubuntu22.04-d
 
 def validate_spec(s):
     c, m, name, w = s["contract"], s["model"], s["model_name"], s["world_size"]
-    if name not in MODELS or w not in (64,128) or s["method"] != "soft" or s["schema_version"] != 3:
-        raise ValueError("expected a schema v3 SOFT reference spec for 64/128 devices")
+    if name not in MODELS or w not in (64,128,256) or s["method"] != "soft" or s["schema_version"] != 3:
+        raise ValueError("expected a schema v3 SOFT reference spec for 64/128/256 devices")
     if tuple(m[k] for k in ("layers","hidden","ffn","heads")) != MODELS[name] or (m["groups"],m["kv"]) != (8,128):
         raise ValueError("reference model dimensions differ from agreed workload")
+    tp, pp = {"8b":(8,4), "14b":(4,8), "32b":(8,8)}[name] if w==256 else ((8 if name=="32b" else 4),4)
     expected = dict(model={k:m[k] for k in ("layers","hidden","ffn","heads","groups","kv")}, model_name=name,
-                    world_size=w, gbs=w//2 if name=="32b" else w, mbs=1, seq_length=2048, dtype="bf16",
+                    world_size=w, gbs=16*w//(tp*pp), mbs=1, seq_length=2048, dtype="bf16",
                     seed=s["seed"], tokenizer="/public/home/qianyj1/yuhui/models/Qwen3-8B",
                     data_path="/public/home/qianyj1/yuhui/data/qwen-alpaca/alpaca_text_document",split="98,1,1",
                     recompute=dict(granularity="full",method="uniform",num_layers=1) if name!="8b" else None,
@@ -31,7 +32,7 @@ def validate_spec(s):
     diffs = sorted(expected.keys() ^ c.keys() | {k for k in expected.keys() & c.keys() if expected[k] != c[k]})
     if diffs or s["gbs"] != expected["gbs"] or s["image"] != IMAGE:
         raise ValueError(f"reference workload mismatch: {diffs or ['gbs/image']}")
-    if (m["tp"],m["pp"])!=((8 if name=="32b" else 4),4) or type(s["recompute"]) is not bool or s["recompute"] != (name!="8b"):
+    if (m["tp"],m["pp"])!=(tp,pp) or type(s["recompute"]) is not bool or s["recompute"] != (name!="8b"):
         raise ValueError("reference parallel preset or full recompute mismatch")
     case, mode, events = s["case_id"], s["mode"], s["faults"]
     if mode not in ("formal","smoke") or case not in (*FIXED,"no_fault","continuous4"):
@@ -66,9 +67,14 @@ def intervals(s):
 
 def generate(manifest, world, model, output, dry=False):
     out, matrix = external(output), []
-    for path in read(manifest)["runs"]:
+    reference=read(manifest)
+    if reference["schema_version"]!=3 or reference["world_size"]!=world:
+        raise ValueError("reference manifest schema or world size mismatch")
+    for path in reference["runs"]:
         s=read(path)
-        if s["method"]!="soft" or s["world_size"]!=world or model and model!=s["model_name"]:
+        if s["world_size"]!=world:
+            raise ValueError(f"reference world size differs from manifest: {path}")
+        if s["method"]!="soft" or model and model!=s["model_name"]:
             continue
         validate_spec(s)
         for duration in intervals(s):

@@ -2,7 +2,7 @@
 set -euo pipefail
 nodes=$1 config=$2 action=$3
 shift 3
-job=${SLURM_JOB_ID:-} hosts=${SLURM_JOB_NODELIST:-} ip="" dry=0
+job= hosts= ip="" dry=0
 image=${CHAMELEON_IMAGE:-42.228.13.241:5000/jenkins/model_test_env/megatron:0.19.2-ubuntu22.04-dtk2610-py3.12-sf_b075-20261204-1146}
 while (($#)); do
     case $1 in
@@ -65,9 +65,11 @@ mode=${settings[3]} spec=${settings[4]}
 if [[ $mode == atomic256 ]]; then
     [[ $image == 42.228.13.241:5000/jenkins/model_test_env/megatron:0.19.2-ubuntu22.04-dtk2610-py3.12-sf_b075-20261204-1146 ]] || exit 2
     probe=("${PYTHON:-python3}" "$repo/scripts/atomic_launch.py" select "$out" "$nodes")
+    if [[ -n $job ]]; then probe+=(--jobid "$job"); fi
+    if [[ -n $hosts ]]; then probe+=(--nodelist "$hosts"); fi
     if ((dry)); then
         "${probe[@]}" --dry-run
-        job='<job-by-size-then-id>'
+        job=${job:-'<job-by-size-then-id>'}
         hosts="<${nodes}-sorted-idle-nodes>"
         node0='<first-idle-node>'
     else
@@ -79,6 +81,8 @@ if [[ $mode == atomic256 ]]; then
         node0=${hosts%%,*}
     fi
 else
+    job=${job:-${SLURM_JOB_ID:-}}
+    hosts=${hosts:-${SLURM_JOB_NODELIST:-}}
     [[ -n $job && -n $hosts ]] || exit 2
     probe=("${PYTHON:-python3}" "$soft/experiments/e2e_eval/preflight.py" "$job" "$hosts" "$nodes" "$out")
     if ((dry)); then

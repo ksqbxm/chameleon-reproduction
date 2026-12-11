@@ -72,7 +72,11 @@ def main():
         p.error("run needs an existing --jobid and --nodelist")
     groups = defaultdict(list)
     exported = set()
-    allocation = [] if atomic else ["--jobid",args.jobid or "JOBID","--nodelist",args.nodelist or "NODELIST"]
+    allocation = []
+    if args.jobid or not atomic:
+        allocation.extend(["--jobid", args.jobid or "JOBID"])
+    if args.nodelist or not atomic:
+        allocation.extend(["--nodelist", args.nodelist or "NODELIST"])
     def command(script, action, row, cache, out):
         return ["bash", (ROOT/"scripts"/script).as_posix(), str(cfg["cluster"]["nodes"]),
                 args.config.resolve().as_posix(), action, *allocation,

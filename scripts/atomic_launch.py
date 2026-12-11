@@ -1,4 +1,5 @@
 """Login-node supervision for atomic256. Only the node step starts containers."""
+import argparse
 import json
 from pathlib import Path
 import signal
@@ -12,15 +13,16 @@ from chameleon.eval_io import read, save
 from chameleon.eval_record import measurement_header
 
 
-def select(directory, count, dry):
+def select(directory, count, dry, job=None, hosts=None):
     sys.path.insert(0, str(reference_config().parent))
     from preflight import idle_command, select_idle
     if dry:
         print(json.dumps(["squeue", "-h", "-u", "<user>", "-t", "RUNNING", "-o", "%i %D %N"]))
-        print(json.dumps(idle_command("<job-by-size-then-id>", "<allocated-nodes>", "<allocation-size>")))
+        count_hint = "<nodelist-size>" if hosts else "<allocation-size>"
+        print(json.dumps(idle_command(job or "<job-by-size-then-id>", hosts or "<allocated-nodes>", count_hint)))
         return
     try:
-        job, nodes, _ = select_idle(directory, count, None, None)
+        job, nodes, _ = select_idle(directory, count, job, hosts)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         save(directory/"preflight/result.json", dict(status="blocked", issues=[str(error)]))
         raise
@@ -78,7 +80,13 @@ def supervise(directory, argv, config, run_id):
 if __name__ == "__main__":
     command, directory, *args = sys.argv[1:]
     if command == "select":
-        select(Path(directory), int(args[0]), "--dry-run" in args)
+        parser = argparse.ArgumentParser()
+        parser.add_argument("count", type=int)
+        parser.add_argument("--jobid")
+        parser.add_argument("--nodelist")
+        parser.add_argument("--dry-run", action="store_true")
+        options = parser.parse_args(args)
+        select(Path(directory), options.count, options.dry_run, options.jobid, options.nodelist)
     elif command == "supervise":
         config, run_id, *argv = args
         sys.exit(supervise(Path(directory), argv, config, run_id))

@@ -127,6 +127,23 @@ def test_small_matrix_cli_and_physical_writer(tmp_path, monkeypatch, external_co
     assert {json.loads(line)["world_size"] for line in launches if line.startswith("{")} == {world}
 
 
+def test_atomic_matrix_forwards_explicit_allocation(tmp_path, external_contract):
+    output = tmp_path/"matrix"
+    eval_config.generate(reference_manifest(tmp_path/"ref", 32), 32, None, output)
+    # Stop at the selection boundary before the launcher can start a Slurm step.
+    eval_config.reference_config().with_name("preflight.py").write_text(
+        "idle_command = None\n"
+        "def select_idle(directory, count, job, hosts):\n"
+        "    raise ValueError(f'fixture probe received {count} {job} {hosts}')\n")
+    result = subprocess.run(
+        [sys.executable, str(SCRIPTS/"run_eval_matrix.py"), "run", "--config", str(output/"config.json"),
+         "--cache-root", str(tmp_path/"cache"), "--jobid", "12345", "--nodelist", "node[01-04]"],
+        capture_output=True, text=True, timeout=30)
+    assert result.returncode != 0
+    probe, = output.glob("runs/**/preflight/result.json")
+    assert read(probe) == {"status": "blocked", "issues": ["fixture probe received 4 12345 node[01-04]"]}
+
+
 def test_matrix_rejects_inconsistent_size_before_export(tmp_path, monkeypatch, external_contract):
     manifest = reference_manifest(tmp_path/"ref", 32)
     with pytest.raises(ValueError, match="world size"):

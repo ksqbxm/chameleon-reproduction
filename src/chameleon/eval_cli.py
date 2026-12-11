@@ -35,7 +35,8 @@ def report_groups(soft_root, manifest_path, groups, no_plots):
                             and s["contract"]==m["contract"]),None)
             if m["method"]!="chameleon" or reference is None:
                 raise ValueError(f"attempt differs from SOFT workload: {path}")
-            included=path in selected
+            # A pre-layout failure has no observed TP/PP/DP tuple for the v4 importer.
+            included=path in selected and (m["mode"] != "atomic256" or m["layout_id"] is not None)
             coverage.append(dict(measurement=path,comparison=included,group=str(name),
                                  **{k:m[k] for k in (*keys,"run_id","layout_id","applicable_intervals_s","status")},
                                  parallel_identity=m["parallel_identity"],error_evidence=m.get("error_evidence"),
@@ -75,6 +76,7 @@ def main(argv):
     exp=commands.add_parser("eval-export-contract")
     exp.add_argument("--spec",required=True)
     exp.add_argument("--soft-root",required=True)
+    exp.add_argument("--reuse",action="store_true",help="verify and reuse a published cache")
     run=commands.add_parser("eval")
     run.add_argument("--config",required=True)
     run.add_argument("--run-id",required=True)
@@ -95,8 +97,20 @@ def main(argv):
         matrix=generate(args.manifest,args.world_size,args.model,args.output_dir,args.dry_run)
         print(json.dumps(matrix))
     elif args.command=="eval-export-contract":
-        from .eval_data import export_reference
-        print(export_reference(args.spec,args.soft_root,args.output_dir))
+        if not Path("/.dockerenv").is_file():
+            parser.error("eval-export-contract requires the reference Docker container")
+        from .eval_data import export_reference, verify_cache
+        from .eval_run import load_workload
+        try:
+            manifest = export_reference(args.spec,args.soft_root,args.output_dir)
+        except FileExistsError:
+            if not args.reuse:
+                raise
+            out = external(args.output_dir)
+            verify_cache(out)
+            load_workload(read(args.spec),out)
+            manifest = out/"cache.json"
+        print(manifest)
     elif args.command=="eval-report":
         report_groups(args.soft_root,args.manifest,args.groups,args.no_plots)
     else:
@@ -124,5 +138,6 @@ def main(argv):
         finally:
             launcher.close()
         print(json.dumps({"status":result["status"],"output":str(out)}))
-        return 0 if result["status"]=="ok" else 1
+        observed = ("ok","aborted") if cfg.get("mode") == "atomic256" else ("ok",)
+        return 0 if result["status"] in observed else 1
     return 0

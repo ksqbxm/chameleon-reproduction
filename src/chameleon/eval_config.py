@@ -1,8 +1,17 @@
 """SOFT workload validation and minimum-peak contiguous initial partitions."""
+import os
 from pathlib import Path
+import runpy
 
 from .contracts import stable_hash
-from .eval_data import external, read, save
+from .eval_io import external, file_hash, read, save
+
+ATOMIC = "atomic256"
+
+
+def reference_config():
+    root = Path(os.environ.get("SOFT_REPO", Path(__file__).resolve().parents[3] / "SOFT"))
+    return root / "experiments/e2e_eval/config.py"
 
 MODELS = {"8b":(36,4096,12288,32), "14b":(40,5120,17408,40), "32b":(64,5120,25600,64)}
 INTERVALS = (600,1800,3600,7200,30960,78480)
@@ -10,8 +19,15 @@ FIXED = {"single_gpu":[13], "same_node_double":[12,13], "cross_node_double":[13,
 IMAGE = "42.228.13.241:5000/jenkins/model_test_env/megatron:0.19.2-ubuntu22.04-dtk2610-py3.12-sf_b075-20261204-1146"
 
 
-def validate_spec(s):
+def validate_spec(s, *, soft_root=None):
     c, m, name, w = s["contract"], s["model"], s["model_name"], s["world_size"]
+    if s["mode"] == ATOMIC:
+        # Use the versioned producer's validation, including the seeded physical trace.
+        source = reference_config() if soft_root is None else Path(soft_root)/"experiments/e2e_eval/config.py"
+        runpy.run_path(str(source))["validate_spec"](s)
+        if s["method"] != "soft" or s["config_id"] != stable_hash({k:v for k,v in s.items() if k != "config_id"}):
+            raise ValueError("invalid SOFT atomic reference identity")
+        return
     if name not in MODELS or w not in (64,128,256) or s["method"] != "soft" or s["schema_version"] != 3:
         raise ValueError("expected a schema v3 SOFT reference spec for 64/128/256 devices")
     if tuple(m[k] for k in ("layers","hidden","ffn","heads")) != MODELS[name] or (m["groups"],m["kv"]) != (8,128):
@@ -57,6 +73,8 @@ def validate_spec(s):
 
 
 def intervals(s):
+    if s.get("mode") == ATOMIC:
+        return (1800,)
     if s["model_name"]=="14b":
         if s["case_id"]=="single_gpu":
             return INTERVALS
@@ -68,7 +86,8 @@ def intervals(s):
 def generate(manifest, world, model, output, dry=False):
     out, matrix = external(output), []
     reference=read(manifest)
-    if reference["schema_version"]!=3 or reference["world_size"]!=world:
+    atomic = reference.get("mode") == ATOMIC
+    if reference["schema_version"] != (4 if atomic else 3) or reference["world_size"]!=world:
         raise ValueError("reference manifest schema or world size mismatch")
     for path in reference["runs"]:
         s=read(path)
@@ -76,6 +95,8 @@ def generate(manifest, world, model, output, dry=False):
             raise ValueError(f"reference world size differs from manifest: {path}")
         if s["method"]!="soft" or model and model!=s["model_name"]:
             continue
+        if s["schema_version"] != reference["schema_version"] or s["mode"] != reference["mode"]:
+            raise ValueError("reference run and manifest protocol differ")
         validate_spec(s)
         for duration in intervals(s):
             row = dict(reference_spec=str(Path(path).resolve()),reference_hash=stable_hash(s), D=duration,
@@ -85,6 +106,13 @@ def generate(manifest, world, model, output, dry=False):
         raise ValueError("empty or duplicate SOFT matrix")
     result = dict(schema_version=1,world_size=world,cluster=dict(nodes=world//8,controller_port=29631,
                   controller_interface="eno1",timeout_s=900), matrix=matrix, output_dir=str(out))
+    if atomic:
+        expected = sum(6 if name == "14b" else 2 for name in MODELS if not model or name == model)
+        if len(matrix) != expected:
+            raise ValueError("incomplete atomic256 reference matrix")
+        matrix.sort(key=lambda r: "14b-single_gpu-" not in r["run_id"])
+        result.update(mode=ATOMIC, reference_manifest=str(Path(manifest).resolve()),
+                      manifest_sha256=file_hash(manifest), contract_source_sha256=file_hash(reference_config()))
     if not dry:
         if (out/"config.json").exists():
             raise FileExistsError(out/"config.json")
@@ -144,7 +172,10 @@ def partition(rows, pp, ga, lower=False):
 
 
 def workload_contract(spec):
-    return {k:v for k,v in spec["contract"].items() if k != "fault_trace_hash"}
+    ignored = {"fault_trace_hash"}
+    if spec["contract"].get("measurement_semantics") == ATOMIC:
+        ignored.add("steady_window")
+    return {k:v for k,v in spec["contract"].items() if k not in ignored}
 
 
 def check_reference_evidence(spec, evidence):

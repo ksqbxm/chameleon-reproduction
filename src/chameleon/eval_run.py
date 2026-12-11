@@ -1,6 +1,7 @@
 """Chameleon measurement runner. Only the controller clock measures cross-rank pauses."""
 import csv
 import json
+import math
 import os
 import statistics
 import subprocess
@@ -12,8 +13,8 @@ from pathlib import Path
 
 from .contracts import ClusterState, FailureEvent, WorkerIdentity, stable_hash
 from .decision_center import DecisionCenter, NoUsablePolicyError
-from .eval_config import (candidates, check_reference_evidence, intervals,
-                          layout_costs, layout_group, validate_spec)
+from .eval_config import (ATOMIC, candidates, check_reference_evidence, intervals,
+                          layout_costs, layout_group, validate_spec, workload_contract)
 from .eval_data import KEYS, arrays, effective_count, external, read, save
 from .eval_profile import compose
 from .eval_record import measurement_header
@@ -27,12 +28,9 @@ def load_workload(spec, directory):
     import hashlib
     manifest = (directory/"cache.json").read_bytes()
     contract = json.loads(manifest)
-    c = dict(spec["contract"])
-    expected = dict(contract["reference_contract"])
-    for key in ("fault_trace_hash",):
-        expected.pop(key)
-        c.pop(key)
-    if c != expected or contract["seq"]!=2048 or contract["count"] < spec["gbs"]*spec["train_iters"]:
+    expected = workload_contract({"contract": contract["reference_contract"]})
+    horizon = spec["contract"].get("dataset_iters", spec["train_iters"])
+    if workload_contract(spec) != expected or contract["seq"]!=2048 or contract["count"] < spec["gbs"]*horizon:
         raise ValueError("cache workload or coverage mismatch")
     cache=arrays(str(directory))
     evidence=contract["evidence_identity"]
@@ -58,7 +56,7 @@ def load_workload(spec, directory):
     for key,v in required.items():
         if f.get(key)!=str(v):
             raise ValueError(f"unsupported reference {key}: {f.get(key)} vs {v}")
-    if contract["lr_decay_iters"]!=spec["train_iters"]:
+    if contract["lr_decay_iters"] != spec["contract"].get("lr_decay_iters", spec["train_iters"]):
         raise ValueError("reference cosine schedule horizon mismatch; export this case separately")
     config=QwenConfig(int(f["padded_vocab_size"]),m["hidden"],m["layers"],m["heads"],m["ffn"],m["groups"],
                       m["kv"],spec["gbs"],str(directory),spec["train_iters"],float(f["layernorm_epsilon"]),
@@ -77,13 +75,19 @@ def runtime(config, layout, root, device, launcher, profile=False):
                               artifact_dir=str(root),behavior="calibrate" if profile else "normal",launcher=launcher)
 
 
-def stages(steps, recs, smoke=False):
+def stages(steps, recs, smoke=False, windows=None):
     out=[]
     for index in range(len(recs)+1):
         ordinary=[s for s in steps if s["stage"]==index and s["compute_s"] is not None]
-        sample = (ordinary[5:10] if len(ordinary) >= 10 else ordinary) if smoke else ordinary[2:][-5:]
-        if not smoke and len(sample) < 3:
-            sample = []
+        if windows is not None:
+            wanted = windows[index]
+            sample = [s for s in ordinary if s["iteration"] in wanted]
+            if [s["iteration"] for s in sample] != wanted:
+                sample = []
+        else:
+            sample = (ordinary[5:10] if len(ordinary) >= 10 else ordinary) if smoke else ordinary[2:][-5:]
+            if not smoke and len(sample) < 3:
+                sample = []
         out.append(dict(stage=index,valid_steps=len(ordinary),window_iterations=[r["iteration"] for r in sample],
                         t_s=statistics.mean(r["compute_s"] for r in sample) if sample else None,
                         effective_tokens_per_sample=sum(r["tokens"] for r in sample)/sum(r["samples"] for r in sample) if sample else None,
@@ -116,6 +120,8 @@ def measure(rt, spec, D, profile, budget, root, result):
     pending=None
     stage=0
     events={e["iteration"]:e for e in spec["faults"]}
+    atomic = spec["mode"] == ATOMIC
+    windows = spec["contract"]["steady_window"] if atomic else None
     logs=root/"measurements"
     logs.mkdir(parents=True,exist_ok=True)
     seq=0
@@ -130,6 +136,8 @@ def measure(rt, spec, D, profile, budget, root, result):
             result["initial_placement"]=[dict(physical_rank=i,worker=asdict(w),node=getattr(rt.processes[i],"node",None),
                  pid=rt.processes[i].pid,local_device=rt.ready[i]["device"],loaded_libraries=rt.ready[i].get("loaded_libraries"),pipeline=rt.topology.location(i)[0],
                  stage=rt.topology.location(i)[1]) for i,w in enumerate(rt.topology.ranks)]
+            if atomic:
+                save(root/"train-ready.json", {"generation":rt.state.generation})
             previous=start()
             for iteration in range(1,spec["train_iters"]+1):
                 emit("step_start",iteration=iteration)
@@ -145,16 +153,24 @@ def measure(rt, spec, D, profile, budget, root, result):
                 peaks=[r["peak_allocated_bytes"] for r in reply["reports"] if "peak_allocated_bytes" in r]
                 tokens=sum(n for i,n,digest in consumed)
                 loss=reply["loss_global_sum"]/max(1,tokens) if rt.topology.config.per_token else reply["loss_global_mean"]
+                if atomic and (not math.isfinite(loss) or reply["sample_ids"] != list(range((iteration-1)*spec["gbs"], iteration*spec["gbs"]))):
+                    raise ValueError("invalid committed loss or sample sequence")
                 wall = (now - previous) / 1e9
                 row=dict(iteration=iteration,stage=stage,samples=reply["global_sample_count"],loss=loss,
                          commit_interval_s=wall,compute_s=wall if pending is None else None,tokens=tokens,
                          highwater=iteration*spec["gbs"],recovery=pending is not None,peak_allocated_bytes=max(peaks,default=None),
                          peak_reserved_bytes=max((r.get("peak_reserved_bytes",0) for r in reply["reports"]),default=0))
                 steps.append(row)
+                if atomic:
+                    row.update(batch_verified=True, gbs_consistent=True, samples_per_s=row["samples"]/wall)
+                    if iteration == spec["train_iters"]:
+                        save(root/"terminal-commit.json", {"iteration":iteration})
                 result["progress_highwater"]=iteration
                 if pending is not None:
                     if pending["iteration"]+1!=iteration or reply["sample_ids"][0]!=(iteration-1)*spec["gbs"]:
                         raise RuntimeError("recovery did not continue from committed high-watermark")
+                    if atomic:
+                        pending["commit_peak_allocated_bytes"] = row["peak_allocated_bytes"]
                     pending.update(wall_s=(now-pending.pop("start_ns"))/1e9,rollback_steps=0,rollback_s=0.,recovery_credit_steps=1)
                     pending=None
                 previous=now
@@ -226,7 +242,7 @@ def measure(rt, spec, D, profile, budget, root, result):
                 emit("recovery_return",event_id=event["event_id"])
                 pending=rec
     finally:
-        result["stages"]=stages(steps,records,smoke=spec["mode"]=="smoke")
+        result["stages"]=stages(steps,records,smoke=spec["mode"]=="smoke",windows=windows)
         if records and records[-1].get("aborted"):
             result["stages"].pop()
         for i,r in enumerate(records):
@@ -241,6 +257,8 @@ def measure(rt, spec, D, profile, budget, root, result):
                 alive.difference_update(r["failed_ranks"])
                 active = len(r["active_ranks"]) if r.get("active_ranks") is not None else None
             rows = [x for x in steps if x["stage"] == i]
+            if atomic:
+                s["save_s"] = None
             s.update(
                 initial_gpus=spec["world_size"],
                 alive_gpus=len(alive),
@@ -257,6 +275,14 @@ def measure(rt, spec, D, profile, budget, root, result):
                     effective_tokens_per_s_alive_gpu=x["tokens"] / x["commit_interval_s"] / len(alive),
                 )
         for r in records:
+            if atomic:
+                r.setdefault("active_ranks", None)
+                r.setdefault("wall_s", None)
+                r.setdefault("rollback_s", None)
+                r.setdefault("recovery_credit_steps", 0)
+                peaks = (r.get("preview_peak_allocated_bytes"), r.get("recovery_peak_allocated_bytes"),
+                         r.get("commit_peak_allocated_bytes"))
+                r.update(load_s=None, recovery_peak_bytes=max((p for p in peaks if p is not None), default=None))
             r.update(
                 detection_s=r.get("detection_s"),
                 decision_s=r.get("decision_s"),
@@ -283,7 +309,17 @@ def measure(rt, spec, D, profile, budget, root, result):
                 writer.writeheader()
                 writer.writerows(steps)
     if result["status"]!="aborted":
-        result["status"]="ok" if spec["mode"]=="smoke" or all(s["t_s"] for s in result["stages"]) else "incomplete"
+        complete = all(s["t_s"] for s in result["stages"])
+        if atomic:
+            complete = (result["progress_highwater"] == spec["train_iters"] and
+                        (rt.audit or {}).get("clean") is True and
+                        [s["window_iterations"] for s in result["stages"]] == windows)
+            if not complete:
+                result["issues"].append("incomplete atomic progress, steady windows or worker cleanup")
+            if spec["case_id"] == "single_gpu" and records and complete:
+                if set(records[0]["active_ranks"]) == set(range(spec["world_size"])) - set(records[0]["failed_ranks"]):
+                    result["continuous_policy"] = {"rule":"all_survivors"}
+        result["status"]="ok" if spec["mode"]=="smoke" or complete else "incomplete"
 
 
 def run(config_path, run_id, cache_dir, output, launcher, after_oom=None):
@@ -355,6 +391,7 @@ def run(config_path, run_id, cache_dir, output, launcher, after_oom=None):
         frozen=read(frozen_path) if frozen_path.exists() else None
         result["layout_evidence"]=str(frozen_path)
         phase="capacity"
+        capacity_start=time.monotonic()
         for choice in candidates(costs,c.global_batch_size,spec["world_size"],budget,group):
             if frozen and choice["pp"]!=frozen["pp"]:
                 continue
@@ -409,6 +446,7 @@ def run(config_path, run_id, cache_dir, output, launcher, after_oom=None):
                 result["error_evidence"]=dict(stage="capacity",device=err["device"],log=str(Path(failed["directory"])/f"error-rank-{err['rank']}.json"))
             result.update(status=status,issues=["No remaining legal PP passed capacity verification"])
             return result
+        result["capacity_search_s"]=time.monotonic()-capacity_start
         result.update(parallel_identity=dict(tp=1,pp=choice["pp"],dp=choice["dp"],ga=choice["ga"],recompute=c.recompute,
                           stage_modules=choice["stage_modules"]),layout_id=choice["layout_id"],config_id=choice["layout_id"])
         phase="profiling"
@@ -436,13 +474,14 @@ def run(config_path, run_id, cache_dir, output, launcher, after_oom=None):
         result.update(status=status,issues=[str(error)])
         failure=root/"error.log"
         failure.write_text(traceback.format_exc(),encoding="utf-8")
-        during=any("start_ns" in r and "wall_s" not in r for r in result["recoveries"])
+        during=any("start_ns" in r and r.get("wall_s") is None for r in result["recoveries"])
         result["error_evidence"]=dict(stage="recovery" if during else phase,device=oom[1]["device"] if oom else None,
                                       log=str(oom[0] if oom else failure))
     finally:
         result["pp_search"]=attempts
         save(root/"calibration"/"pp-search.json",attempts)
-        save(root/"measurements"/"measurements.json",result)
+        name = "pending.json" if spec["mode"] == ATOMIC else "measurements.json"
+        save(root/"measurements"/name,result)
         repo=Path(__file__).resolve().parents[2]
         def git(*args):
             return subprocess.check_output(["git","-c",f"safe.directory={repo.as_posix()}","-C",str(repo),*args],text=True).strip()

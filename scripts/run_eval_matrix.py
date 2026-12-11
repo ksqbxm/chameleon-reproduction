@@ -2,6 +2,7 @@
 import argparse
 from collections import defaultdict
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -9,8 +10,35 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/"src"))
 from chameleon.contracts import stable_hash
-from chameleon.eval_config import workload_contract
-from chameleon.eval_data import external, read, save
+from chameleon.eval_config import ATOMIC, workload_contract
+from chameleon.eval_io import external, read, save
+
+
+def pair_ettr(paths):
+    measured = [(Path(path), read(path)) for path in paths]
+    ref = next(((p,m) for p,m in measured if m["case_id"] == "no_fault" and m["status"] == "ok"), None)
+    if ref is None:
+        return
+    ref_path, baseline = ref
+    for path, m in measured:
+        if m["status"] != "ok":
+            continue
+        if (m["layout_id"] != baseline["layout_id"] or m["evidence_identity"] != baseline["evidence_identity"]
+                or workload_contract(m) != workload_contract(baseline)):
+            raise ValueError("ETTR requires a matching no-fault reference")
+        lifecycle = m["lifecycle"]
+        steps = m["steps"]
+        wall = lifecycle["init_s"] + sum(s["commit_interval_s"] for s in steps) + lifecycle["teardown_s"]
+        alive = [s["alive_gpus"] for s in m["stages"]]
+        alive_seconds = (lifecycle["init_s"]*alive[0] + lifecycle["teardown_s"]*alive[-1]
+                         + sum(s["commit_interval_s"]*alive[s["stage"]] for s in steps))
+        tokens = sum(s["tokens"] for s in steps)
+        t0 = baseline["stages"][0]["t_s"]
+        m.update(ettr=m["progress_highwater"] * t0 / wall, ettr_window_s=wall,
+                 t_iter_0_s=t0, no_fault_reference=str(ref_path),
+                 samples_per_s=sum(s["samples"] for s in steps)/wall,
+                 effective_tokens_per_s=tokens/wall, effective_tokens_per_s_alive_gpu=tokens/alive_seconds)
+        save(path, m)
 
 
 def main():
@@ -23,22 +51,37 @@ def main():
     p.add_argument("--nodelist")
     args = p.parse_args()
     cfg = read(args.config)
+    atomic = cfg.get("mode") == ATOMIC
+    if args.soft_root:
+        os.environ["SOFT_REPO"] = str(args.soft_root.resolve())
     root, caches = external(cfg["output_dir"]), external(args.cache_root)
     if args.action == "export" and args.soft_root is None:
         p.error("export needs --soft-root in the reference environment")
-    if args.action == "run" and not (args.jobid and args.nodelist):
+    local_export = not atomic and args.action == "export" and Path("/.dockerenv").is_file()
+    if not atomic and not local_export and args.action in ("export","run") and not (args.jobid and args.nodelist):
         p.error("run needs an existing --jobid and --nodelist")
     groups = defaultdict(list)
+    exported = set()
+    allocation = [] if atomic else ["--jobid",args.jobid or "JOBID","--nodelist",args.nodelist or "NODELIST"]
+    def command(script, action, row, cache, out):
+        return ["bash", (ROOT/"scripts"/script).as_posix(), str(cfg["cluster"]["nodes"]),
+                args.config.resolve().as_posix(), action, *allocation,
+                *(["--dry-run"] if args.action == "dry-run" else []),
+                "--", "--run-id", row["run_id"], "--cache-dir", cache.as_posix(), "--output-dir", out.as_posix()]
     for row in cfg["matrix"]:
         spec = read(row["reference_spec"])
         if stable_hash(spec) != row["reference_hash"]:
             raise ValueError(f"reference spec changed for {row['run_id']}")
         contract = workload_contract(spec)
         group = stable_hash([contract,spec["mode"]])
-        cache = caches/stable_hash([contract,spec["train_iters"]])
-        if args.action == "export" and not (cache/"cache.json").exists():
-            subprocess.run([sys.executable,"-m","chameleon","eval-export-contract","--spec",row["reference_spec"],
-                            "--soft-root",str(args.soft_root),"--output-dir",str(cache)],check=True)
+        cache = caches/spec["model_name"] if atomic else caches/stable_hash([contract,spec["train_iters"]])
+        if cache not in exported and (args.action == "export" or atomic and args.action == "dry-run"):
+            launch = command("launch_eval.sh", "export", row, cache, root/"export-preflight"/cache.name)
+            if local_export:
+                launch = [sys.executable, "-m", "chameleon", "eval-export-contract", "--spec", row["reference_spec"],
+                          "--soft-root", str(args.soft_root), "--output-dir", str(cache), "--reuse"]
+            subprocess.run(launch, check=True)
+            exported.add(cache)
         groups[group].append((row,cache))
     if args.action == "export":
         return
@@ -62,14 +105,19 @@ def main():
                         break
                     retry += 1
                     out = base.with_name(f"{base.name}-retry{retry}")
-                launch = ["bash", str(ROOT/"scripts"/"launch_dcu.sh"), str(cfg["cluster"]["nodes"]),
-                          str(args.config.resolve()), "eval", "--jobid",args.jobid or "JOBID",
-                          "--nodelist",args.nodelist or "NODELIST","--","--run-id",row["run_id"],
-                          "--cache-dir",str(cache),"--output-dir",str(out)]
+                launch = command("launch_dcu.sh", "eval", row, cache, out)
                 if after:
                     launch.extend(["--after-recovery-oom",str(after)])
                 if args.action == "dry-run":
-                    print(json.dumps(launch))
+                    if atomic:
+                        spec = read(row["reference_spec"])
+                        print(json.dumps(dict(run_id=row["run_id"], D=row["D"], train_iters=spec["train_iters"],
+                                              faults=spec["faults"], windows=spec["contract"]["steady_window"],
+                                              tp=1, pp_policy="min-feasible", gbs=spec["gbs"],
+                                              recompute=spec["contract"]["recompute"])), flush=True)
+                        subprocess.run(launch, check=True)
+                    else:
+                        print(json.dumps(launch))
                     continue
                 measured = out/"measurements"/"measurements.json"
                 if not measured.exists():
@@ -86,6 +134,8 @@ def main():
                     after, cohort = measured, cohort+1
                     upgrade = True
                     break
+                if atomic and row["run_id"].startswith("chameleon-14b-single_gpu-") and result["status"] != "ok":
+                    raise RuntimeError(f"14b single_gpu gate {result['status']}: {measured}")
                 if result["status"] not in ("ok","aborted","estimated_infeasible","oom"):
                     raise RuntimeError(f"{result['status']} in {measured}, see rank and controller logs")
                 paths.append(str(measured))
@@ -96,6 +146,8 @@ def main():
             if upgrade:
                 continue
             if args.action == "run":
+                if atomic:
+                    pair_ettr(paths)
                 save(manifest,dict(evidence,cohort=cohort,comparison=paths,unmeasured=unmeasured))
             break
 

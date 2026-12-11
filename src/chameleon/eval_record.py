@@ -1,13 +1,14 @@
 """Measurement identity shared by the login-node probe and training controller."""
 
 import json
+import hashlib
 import sys
 from pathlib import Path
 
 
 def measurement_header(spec, row, root):
     run_id = row["run_id"]
-    return dict(
+    record = dict(
         schema_version=spec["schema_version"],
         method="chameleon",
         status="blocked",
@@ -26,6 +27,13 @@ def measurement_header(spec, row, root):
         recoveries=[],
         **{k: spec[k] for k in ("model_name", "world_size", "case_id", "repeat_id", "mode", "seed", "fault_seed")},
     )
+    if spec["mode"] == "atomic256":
+        record.update(kind="validation" if spec["case_id"] == "continuous4" else "atomic",
+                      workload_id=spec["workload_id"], checkpoint_interval=spec["checkpoint_interval"],
+                      config_id=hashlib.sha256(run_id.encode()).hexdigest(),
+                      fault_steps=[e["inject_step"] for e in spec["faults"]],
+                      lifecycle=dict(init_s=None, teardown_s=None, source=None), evidence_identity=None)
+    return record
 
 
 if __name__ == "__main__":

@@ -13,27 +13,7 @@ import torch
 from torch.nn import functional as F
 
 
-def read(path):
-    return json.loads(Path(path).read_text(encoding="utf-8"))
-
-
-def file_hash(path):
-    with Path(path).open("rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
-
-
-def external(path):
-    path = Path(path)
-    if not path.is_absolute() or path.resolve().is_relative_to(Path(__file__).resolve().parents[2]):
-        raise ValueError("output must resolve to an absolute directory outside the repository")
-    return path.resolve()
-
-
-def save(path, data):
-    from .process_control import write_json_atomic
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    write_json_atomic(path, data)
+from .eval_io import external, file_hash, read, save
 
 
 KEYS = ("tokens", "labels", "loss_mask", "position_ids")
@@ -41,10 +21,16 @@ KEYS = ("tokens", "labels", "loss_mask", "position_ids")
 
 def verify_cache(root):
     manifest = (root / "cache.json").read_bytes()
-    hashes = json.loads(manifest)["files"]
-    for key in KEYS:
+    info = json.loads(manifest)
+    hashes = info["files"]
+    shared = info.get("reference_contract", {}).get("measurement_semantics") == "atomic256"
+    for key in (*KEYS, "sample_ids") if shared else KEYS:
         if file_hash(root / (key + ".npy")) != hashes[key]:
             raise ValueError(f"{key} cache file hash mismatch on {root}")
+    if shared:
+        for name in ("samples.json", "effective.json"):
+            if file_hash(root / name) != info["metadata_sha256"][name]:
+                raise ValueError(f"{name} cache file hash mismatch on {root}")
     return hashlib.sha256(manifest).hexdigest()
 
 
@@ -115,7 +101,10 @@ def export_reference(spec_path, soft_root, output):
     from .eval_config import validate_spec
     root, out = Path(soft_root).resolve(), external(output)
     spec = read(spec_path)
-    validate_spec(spec)
+    if spec.get("mode") == "atomic256":
+        validate_spec(spec, soft_root=root)
+    else:
+        validate_spec(spec)
     if out.exists():
         raise FileExistsError(out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -151,7 +140,7 @@ def _build_reference(spec, spec_dir, root, out):
     cfg = ns["core_gpt_dataset_config_from_args"](args)
     if cfg.reset_position_ids or cfg.reset_attention_mask:
         raise ValueError("formal workload requires continuous positions and causal attention")
-    count = spec["train_iters"] * spec["gbs"]
+    count = spec["contract"].get("dataset_iters", spec["train_iters"]) * spec["gbs"]
     ds, _, _ = ns["BlendedMegatronDatasetBuilder"](ns["GPTDataset"], [count,0,0], lambda: True, cfg).build()
     anchors, files = write_cache(ds,count,args.seq_length,out)
     from entrypoint import fingerprint_inputs
@@ -166,5 +155,33 @@ def _build_reference(spec, spec_dir, root, out):
                    files=files, count=count, seq=args.seq_length,optimizer=expected_optimizer,
                    generator_argv=sys.argv,loss_scale=getattr(args,"loss_scale",None),
                    lr_decay_iters=args.lr_decay_iters or spec["train_iters"], per_token=bool(args.calculate_per_token_loss),
-                   source_commit=subprocess.check_output(["git","-C",str(root),"rev-parse","HEAD"],text=True).strip())
+                   source_commit=subprocess.check_output(["git","-c",f"safe.directory={root.as_posix()}",
+                                                          "-C",str(root),"rev-parse","HEAD"],text=True).strip())
+    if spec["mode"] == "atomic256":
+        publish_shared_metadata(out, args, payload)
     save(out/"cache.json",payload)
+
+
+def publish_shared_metadata(out, args, payload):
+    """Publish the ResiHP view of the very same five arrays."""
+    np.save(out / "sample_ids.npy", np.arange(payload["count"], dtype=np.int64))
+    files = payload["files"]
+    files["sample_ids"] = file_hash(out / "sample_ids.npy")
+    save(out / "samples.json", dict(schema_version=1, seq_length=args.seq_length, seed=args.seed,
+         split=args.split, generator_version=payload["source_commit"], eod_mask_loss=args.eod_mask_loss,
+         input_sha256=payload["evidence_identity"]["input_sha256"],
+         arrays={k:dict(file=k+".npy", sha256=v) for k,v in files.items()}))
+    keys = ("adam_beta1 adam_beta2 adam_eps weight_decay lr min_lr lr_decay_style lr_warmup_iters "
+            "clip_grad init_method_std reset_position_ids reset_attention_mask eod_mask_loss "
+            "calculate_per_token_loss").split()
+    effective = {k:getattr(args, k) for k in keys}
+    for k in ("main_params_dtype", "main_grads_dtype", "exp_avg_dtype", "exp_avg_sq_dtype"):
+        if getattr(args, k) != torch.float32:
+            raise ValueError(f"unsupported shared optimizer dtype: {k}")
+        effective[k] = "fp32"
+    effective.update(lr_decay_iters=payload["lr_decay_iters"], sample_arrays_sha256=files,
+                     decoupled_weight_decay=getattr(args, "decoupled_weight_decay", True),
+                     apply_wd_to_qk_layernorm=getattr(args, "apply_wd_to_qk_layernorm", False),
+                     scaled_init=not getattr(args, "init_method_xavier_uniform", False))
+    save(out / "effective.json", effective)
+    payload["metadata_sha256"] = {name:file_hash(out / name) for name in ("samples.json", "effective.json")}

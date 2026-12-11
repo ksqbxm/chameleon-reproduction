@@ -1277,3 +1277,20 @@ profile 必须用与 recover-demo **同一份** config 生成：profile identity
 14b、32b 在每个完整 Transformer block 上执行一次非重入重算，保留各样本的 dropout 随机状态。8b 关闭重算。PP 搜索仍按最小合法切分验证容量，试跑最多 10 步，并受本场景真实样本数限制。报告保存实际完成的试跑步数。
 
 正式矩阵读取 SOFT v3 合同，无故障、单故障、连续四次故障分别运行 8、12、36 步。每段跳过两个普通提交后取末尾 3–5 步，smoke 的原有窗口保持不变。启动 Docker 前在所有节点使用 SOFT 的裸 hy-smi 探测。显存或计算占用非零、缺卡或探测失败均阻止启动。原始表保留在外部运行目录。当前验证使用 CPU 和合成故障证据，尚无对应 DCU 真机吞吐或显存实测。
+
+## 2026-12-11 · 256 卡方案 C 本地验收
+
+`exp/eval-256-atomic` 读取 SOFT v4 manifest，固定合同源码、manifest 和各 spec 的摘要。10 个用例共用三个按模型命名的缓存目录，每个目录包含 18 步所需的完整样本。8b、14b、32b 的 GBS 分别为 256、128、64。Chameleon 使用原生 TP=1，运行时实测最小可行 PP 并记录实际布局。首项为 14b single_gpu，按合同在第 2 步提交后注入 rank 13，第 5–7 步取稳态均值。策略选择使用 D=1800 秒。
+
+原子评测从当前用户至少有 32 个节点的 RUNNING 作业中选节点数最多者，同节点数取数值最大的 JOBID。启动器通过 `check_idle.py` 选择 32 个按字母序排列的合格节点。缓存导出和训练共用节点本地的私有 CID 清理脚本。每次训练独立写入测量对象，监督进程在节点步骤退出后补齐生命周期。同模型组完成后用已配对的 no_fault 记录计算短窗口 ETTR，并记录分母和参照路径。
+
+本地复现使用相邻的 SOFT 和 ResiHP 工作树、Git Bash 或 Bash，以及 SOFT 的 v4 校验依赖 `jsonschema>=4.18,<5`。以下命令中的 `OUT` 为仓库外的绝对路径，Python 可从 `src` 导入 Chameleon。
+
+```bash
+python -B ../SOFT/experiments/e2e_eval/eval.py generate --method soft --mode atomic256 --world-size 256 --repeats 1 --output-dir "$OUT/ref"
+python -m chameleon eval-config --manifest "$OUT/ref/manifest.json" --world-size 256 --output-dir "$OUT/output"
+python scripts/run_eval_matrix.py dry-run --config "$OUT/output/config.json" --cache-root "$OUT/cache" --soft-root ../SOFT
+python -m pytest -q tests/unit --device cpu
+```
+
+本轮在 CPU 夹具上验证了两个框架读取相同样本及有效配置，10 份合成记录均通过 SOFT `import-measurements`。dry-run 展开 3 条容器导出命令及 10 条训练命令。DCU 上的布局、峰值显存、吞吐与恢复耗时留待实测。

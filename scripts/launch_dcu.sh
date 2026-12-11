@@ -83,11 +83,11 @@ else
     echo "launch_dcu.sh: warning - no --jobid and no \$SLURM_JOB_ID; run this inside salloc/sbatch" >&2
 fi
 
-NODE0="$(scontrol show hostnames "$NODELIST" | head -1)"
+NODE0="$(scontrol show hostnames "$NODELIST" | awk 'NR==1{print}')"
 if [ -z "$HEAD_IP" ]; then
     # The login node's own address is never reachable as the controller.
     HEAD_IP="$(srun "${SRUN_OPTS[@]}" -N1 -n1 -w "$NODE0" \
-        bash -c "ip -4 -o addr show $IFACE | awk '{print \$4}' | cut -d/ -f1" | head -1)"
+        ip -4 -o addr show "$IFACE" | awk 'NR==1{split($4,a,"/");print a[1]}')"
 fi
 [ -n "$HEAD_IP" ] || { echo "launch_dcu.sh: could not resolve $IFACE on $NODE0" >&2; exit 1; }
 echo "launch_dcu.sh: controller $HEAD_IP:$PORT on $NODE0, $NODES agents on $NODELIST" >&2
@@ -108,6 +108,7 @@ ENV_OPTS=(
     -e NCCL_PXN_DISABLE=0
     -e NCCL_PLUGIN_P2P=ib
     -e RCCL_PXN_GPU_BALANCE=1
+    -e RCCL_DELAY_UNLINK_SHM=1
     -e UCX_IB_NUM_PATHS=1
     -e HSA_FORCE_FINE_GRAIN_PCIE=1
     -e CHAMELEON_SKIP_CONTAINER_CHECK=1

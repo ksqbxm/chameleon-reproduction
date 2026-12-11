@@ -20,7 +20,7 @@ def check(soft,root):
             raise AssertionError(p.stdout+p.stderr)
     for world in (64,128,256):
         out=root/f"soft{world}"
-        call("generate","--world-size",world,"--method","soft","--output-dir",out)
+        call("generate","--mode","formal","--repeats",3,"--world-size",world,"--method","soft","--output-dir",out)
         manifest=out/"manifest.json"
         matrix=generate(manifest,world,None,root/f"chameleon{world}",True)
         assert len(matrix["matrix"])==63

@@ -125,9 +125,20 @@ class NodeAgent:
                 arguments["dtype_name"], arguments["store_spec"], arguments["timeout_s"], child,
                 arguments["origin"], arguments["lr"], arguments["weight_decay"],
                 arguments["behavior"], arguments["directory"], arguments["capture_state"], index))
+            old_cache = {}
             try:
+                if os.environ.get("CHAMELEON_EVAL_MODE") == "atomic256":
+                    # spawn inherits these before unpickling the model or importing torch.
+                    for key, name in (("TRITON_CACHE_DIR","triton"), ("TORCHINDUCTOR_CACHE_DIR","inductor")):
+                        old_cache[key] = os.environ.get(key)
+                        os.environ[key] = f"/tmp/chameleon/rank-{rank}/{name}"
                 process.start()
             finally:
+                for key, value in old_cache.items():
+                    if value is None:
+                        os.environ.pop(key)
+                    else:
+                        os.environ[key] = value
                 child.close()
             self.processes[rank] = process
             pending.append((rank, parent))

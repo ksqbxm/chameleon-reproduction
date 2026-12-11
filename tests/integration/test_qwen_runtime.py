@@ -67,27 +67,61 @@ def test_stage_local_training_and_live_master(tmp_path, device):
     assert runtime.audit["clean"]
 
 
-def test_four_real_kills_from_current_generation(tmp_path, device):
-    from chameleon.eval_run import runtime, measure
+def _profile_qwen(tmp_path, device, dp, train_iters):
+    from chameleon.eval_run import runtime
     from chameleon.eval_profile import compose
     from chameleon.transfer_calibration import run_transfer_calibration
-    from chameleon.eval_data import save
-    c=QwenConfig(7,4,2,2,8,1,4,6,str(tmp_path),18,1e-5,sequence_length=3,dropout=0)
+    c=QwenConfig(7,4,2,2,8,1,4,2*dp,str(tmp_path),train_iters,1e-5,sequence_length=3,dropout=0)
     seq=torch.arange(3)
-    samples=[dict(tokens=(seq+i)%7,labels=(seq+i+1)%7,loss_mask=torch.ones(3),position_ids=seq) for i in range(108)]
+    samples=[dict(tokens=(seq+i)%7,labels=(seq+i+1)%7,loss_mask=torch.ones(3),position_ids=seq)
+             for i in range(c.global_batch_size*train_iters)]
     write_cache(samples,len(samples),3,tmp_path)
-    layout=dict(dp=3,pp=2,stage_modules=[("embedding","blocks.0"),("blocks.1","final_norm","lm_head")])
+    layout=dict(dp=dp,pp=2,stage_modules=[("embedding","blocks.0"),("blocks.1","final_norm","lm_head")])
     cal=run_transfer_calibration(device,tensor_bytes=(4,128),warmup=0,iterations=1,bootstrap_rounds=1,
                                  artifact_dir=str(tmp_path/"cal"),external_output=True)
     with runtime(c,layout,tmp_path/"profile",device,None,True) as trainer:
-        assert_workers(trainer,device,6)
+        assert_workers(trainer,device,dp*2)
         for _ in range(2):
             trainer.train_step()
         profile=compose(c,trainer.snapshot_profiles(),cal)
+    assert profile["steps"][-1]["step_id"] == 2
+    return c, layout, profile
+
+
+def test_atomic_single_failure_before_step_three(tmp_path):
+    from chameleon.eval_run import measure, runtime
+
+    c, layout, profile = _profile_qwen(tmp_path, "cpu", dp=2, train_iters=7)
+    spec = dict(mode="atomic256", case_id="single_gpu", world_size=4, gbs=c.global_batch_size,
+                train_iters=7, faults=[dict(event_id=0, iteration=2, inject_step=3, kill_ranks=[1])],
+                contract=dict(steady_window=[[], [5, 6, 7]], seq_length=c.sequence_length))
+    result = dict(run_id="cpu-single_gpu", status="incomplete", issues=[], recoveries=[],
+                  evidence_identity={"sample_anchors": {}})
+    rt = runtime(c, layout, tmp_path/"actual", "cpu", None)
+    measure(rt, spec, 1800, profile, 10**9, tmp_path, result)
+    assert result["status"] == "ok" and rt.audit["clean"]
+    recovery, = rt.recoveries
+    assert recovery["committed_global_step"] == 2 and recovery["generation"] == 1
+    assert recovery["killed"][0]["exitcode"] and recovery["source_release_after_all_target_acks"]
+    for target in recovery["targets"]:
+        assert {p["step"] for p in target["parameter_steps"]} == {2}
+        assert {t["kind"] for t in target["tensors"]} == {"parameter", "master", "step", "exp_avg", "exp_avg_sq"}
+    assert result["recoveries"][0]["active_ranks"] == [0, 2, 3]
+    assert [s["iteration"] for s in result["steps"] if s["recovery"]] == [3]
+    assert [s["highwater"] for s in result["steps"]] == [i*c.global_batch_size for i in range(1, 8)]
+    assert result["stages"][1]["window_iterations"] == [5, 6, 7]
+
+
+def test_four_real_kills_from_current_generation(tmp_path, device):
+    from chameleon.eval_run import runtime, measure
+    from chameleon.eval_data import save
+    c, layout, profile = _profile_qwen(tmp_path, device, dp=3, train_iters=18)
     events=[dict(iteration=t,kill_ranks=[r],event_id=i) for i,(t,r) in enumerate(zip((3,7,11,15),(1,2,3,4)))]
     result=dict(run_id="four-kills",status="incomplete",recoveries=[dict(event_id=e["event_id"],iteration=e["iteration"],failed_ranks=e["kill_ranks"]) for e in events])
     rt=runtime(c,layout,tmp_path/"actual",device,None)
-    measure(rt,dict(faults=events,gbs=6,mode="smoke",train_iters=18),1800,profile,10**9,tmp_path,result)
+    spec = dict(faults=events, gbs=6, mode="smoke", train_iters=18, world_size=6,
+                contract={"seq_length": c.sequence_length})
+    measure(rt,spec,1800,profile,10**9,tmp_path,result)
     save(tmp_path/"measurements.json",result)
     assert result["resource_audit"]["clean"]
     assert all(r["kills"][0]["exitcode"] for r in result["recoveries"] if "kills" in r)
@@ -110,7 +144,8 @@ def test_only_missing_live_state_is_recorded_as_abort(tmp_path,device,monkeypatc
     layout=dict(dp=1,pp=2,stage_modules=[("embedding","blocks.0"),("blocks.1","final_norm","lm_head")])
     rt=runtime(c,layout,tmp_path/"actual",device,None)
     result=dict(run_id="abort-check",status="incomplete",recoveries=[])
-    spec=dict(faults=[dict(iteration=3,kill_ranks=killed,event_id=0)],gbs=2,mode="smoke",train_iters=4)
+    spec=dict(faults=[dict(iteration=3,kill_ranks=killed,event_id=0)],gbs=2,mode="smoke",train_iters=4,
+              world_size=2,contract={"seq_length": c.sequence_length})
     if bad_digest:
         def corrupt(_):
             raise UnrecoverableStateError("invalid survivor digest")

@@ -1058,9 +1058,14 @@ class DistributedRuntime:
                 raise ValueError("FailureEvent omits a dead worker")
         return tuple(rank for rank in range(len(self.processes)) if rank not in failed)
 
+    def _require_recovery_step(self):
+        if self.state.committed_global_step < 2:
+            raise RuntimeError("recovery requires at least two committed steps")
+
     def preview_recovery_state(self, failure):
         """Build a hypothetical recovery state at a safe point without killing workers."""
         failed = self._failed_ranks(failure)
+        self._require_recovery_step()
         for process in self.processes:
             process.join(0)
             if not process.is_alive():
@@ -1079,8 +1084,9 @@ class DistributedRuntime:
             return recovery
 
     def _inspect_recovery(self, failure, ranks, deadline):
-        if self.state.committed_global_step < 3 or self._required is None:
-            raise RuntimeError("recovery requires complete model metadata and at least three committed steps")
+        self._require_recovery_step()
+        if self._required is None:
+            raise RuntimeError("recovery requires complete model metadata from before the failure")
         for rank in ranks:
             self.connections[rank].send_bytes(b"inspect")
         replies = self._collect("inspect", deadline, ranks=ranks)
@@ -1089,8 +1095,6 @@ class DistributedRuntime:
     def _build_recovery_state(self, failure, ranks, replies):
         from .decision_center import RecoveryState
         from .state_sources import MissingSurvivorSourceError, build_state_source_map
-        if self.state.committed_global_step < 3 or self._required is None:
-            raise RuntimeError("recovery requires complete model metadata and at least three committed steps")
         if not ranks:
             raise MissingSurvivorSourceError("no surviving workers")
         inventories = self._inventories(replies)

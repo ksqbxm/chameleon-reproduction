@@ -426,6 +426,23 @@ def test_single_ack_envelope_preserves_identity_steps_and_sample_accounting(meta
     assert all(worker["exitcode"] == 0 for worker in runtime.audit["workers"])
 
 
+def test_recovery_requires_two_commits_and_pre_failure_metadata(metadata_runtime, monkeypatch):
+    from chameleon import runtime as module
+    from chameleon.contracts import FailureEvent
+    from conftest import _kill_workers
+
+    monkeypatch.setattr(module, "_runtime_worker", _step_metadata_worker)
+    with metadata_runtime as runtime:
+        for step in (0, 1):
+            failure = FailureEvent((runtime.topology.ranks[1].worker_id,), runtime.state.generation, step)
+            with pytest.raises(RuntimeError, match="at least two committed steps"):
+                runtime.preview_recovery_state(failure)
+            runtime.train_step()
+        failure, _ = _kill_workers(runtime, (1,), timeout_s=5)
+        with pytest.raises(RuntimeErrorWithAudit, match="complete model metadata"):
+            runtime.recovery_state(failure)
+
+
 @pytest.mark.parametrize("fault,match", [("identity", "identity"), ("step", "step_id must be an integer")])
 def test_ack_identity_and_integer_step_are_checked_before_commit(metadata_runtime, monkeypatch, fault, match):
     from chameleon import runtime as module

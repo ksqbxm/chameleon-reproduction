@@ -11,7 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/"src"))
 from chameleon.contracts import stable_hash
 from chameleon.eval_config import ATOMIC, workload_contract
-from chameleon.eval_io import external, read, save
+from chameleon.eval_io import external, file_hash, read, save
+from chameleon.eval_record import WORLD_SIZES, applicable_intervals, projection_record
 
 
 def pair_ettr(paths):
@@ -45,6 +46,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("action", choices=("export", "run", "dry-run"))
     p.add_argument("--config", required=True, type=Path)
+    p.add_argument("--world-size", type=int, choices=WORLD_SIZES, help="defaults to the configuration size")
     p.add_argument("--cache-root", required=True, type=Path)
     p.add_argument("--soft-root", type=Path)
     p.add_argument("--jobid")
@@ -52,6 +54,14 @@ def main():
     args = p.parse_args()
     cfg = read(args.config)
     atomic = cfg.get("mode") == ATOMIC
+    world = cfg.get("world_size")
+    if args.world_size is not None and args.world_size != world:
+        p.error("--world-size differs from the configuration")
+    if atomic:
+        manifest = cfg["reference_manifest"]
+        if (world not in WORLD_SIZES or cfg["cluster"]["nodes"] != world // 8
+                or file_hash(manifest) != cfg["manifest_sha256"] or read(manifest)["world_size"] != world):
+            p.error("world size, node count or pinned manifest differs from the configuration")
     if args.soft_root:
         os.environ["SOFT_REPO"] = str(args.soft_root.resolve())
     root, caches = external(cfg["output_dir"]), external(args.cache_root)
@@ -68,13 +78,18 @@ def main():
                 args.config.resolve().as_posix(), action, *allocation,
                 *(["--dry-run"] if args.action == "dry-run" else []),
                 "--", "--run-id", row["run_id"], "--cache-dir", cache.as_posix(), "--output-dir", out.as_posix()]
+    specs = {row["reference_spec"]: read(row["reference_spec"]) for row in cfg["matrix"]}
     for row in cfg["matrix"]:
-        spec = read(row["reference_spec"])
-        if stable_hash(spec) != row["reference_hash"]:
-            raise ValueError(f"reference spec changed for {row['run_id']}")
+        spec = specs[row["reference_spec"]]
+        if stable_hash(spec) != row["reference_hash"] or atomic and spec["world_size"] != world:
+            raise ValueError(f"reference spec or world size changed for {row['run_id']}")
+        if atomic:
+            applicable_intervals(spec, row["D"])
+    for row in cfg["matrix"]:
+        spec = specs[row["reference_spec"]]
         contract = workload_contract(spec)
         group = stable_hash([contract,spec["mode"]])
-        cache = caches/spec["model_name"] if atomic else caches/stable_hash([contract,spec["train_iters"]])
+        cache = caches/f"{world}g"/spec["model_name"] if atomic else caches/stable_hash([contract,spec["train_iters"]])
         if cache not in exported and (args.action == "export" or atomic and args.action == "dry-run"):
             launch = command("launch_eval.sh", "export", row, cache, root/"export-preflight"/cache.name)
             if local_export:
@@ -110,8 +125,10 @@ def main():
                     launch.extend(["--after-recovery-oom",str(after)])
                 if args.action == "dry-run":
                     if atomic:
-                        spec = read(row["reference_spec"])
-                        print(json.dumps(dict(run_id=row["run_id"], D=row["D"], train_iters=spec["train_iters"],
+                        spec = specs[row["reference_spec"]]
+                        print(json.dumps(dict(run_id=row["run_id"], D=row["D"], world_size=world, nodes=world//8,
+                                              applicable_intervals_s=applicable_intervals(spec, row["D"]),
+                                              train_iters=spec["train_iters"],
                                               faults=spec["faults"], windows=spec["contract"]["steady_window"],
                                               tp=1, pp_policy="min-feasible", gbs=spec["gbs"],
                                               recompute=spec["contract"]["recompute"])), flush=True)
@@ -124,9 +141,7 @@ def main():
                     rc = subprocess.run(launch).returncode
                     if not measured.is_file():
                         raise RuntimeError(f"launcher returned {rc} without a measurement in {out}")
-                result = read(measured)
-                if result["run_id"]!=row["run_id"] or result["applicable_intervals_s"]!=[row["D"]]:
-                    raise ValueError(f"unexpected measurement in {out}")
+                result = projection_record(specs[row["reference_spec"]], row, read(measured), measured)
                 if str(measured) not in evidence["attempts"]:
                     evidence["attempts"].append(str(measured))
                     save(manifest,evidence)

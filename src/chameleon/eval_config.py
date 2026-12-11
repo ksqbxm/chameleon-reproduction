@@ -5,6 +5,8 @@ import runpy
 
 from .contracts import stable_hash
 from .eval_io import external, file_hash, read, save
+from .eval_record import POLICY_INTERVAL_S, WORLD_SIZES, applicable_intervals
+from .eval_record import REFERENCE_INTERVALS as INTERVALS
 
 ATOMIC = "atomic256"
 
@@ -14,7 +16,6 @@ def reference_config():
     return root / "experiments/e2e_eval/config.py"
 
 MODELS = {"8b":(36,4096,12288,32), "14b":(40,5120,17408,40), "32b":(64,5120,25600,64)}
-INTERVALS = (600,1800,3600,7200,30960,78480)
 FIXED = {"single_gpu":[13], "same_node_double":[12,13], "cross_node_double":[13,29], "node_failure":list(range(8,16))}
 IMAGE = "42.228.13.241:5000/jenkins/model_test_env/megatron:0.19.2-ubuntu22.04-dtk2610-py3.12-sf_b075-20261204-1146"
 
@@ -74,7 +75,7 @@ def validate_spec(s, *, soft_root=None):
 
 def intervals(s):
     if s.get("mode") == ATOMIC:
-        return (1800,)
+        return (POLICY_INTERVAL_S,)
     if s["model_name"]=="14b":
         if s["case_id"]=="single_gpu":
             return INTERVALS
@@ -87,7 +88,10 @@ def generate(manifest, world, model, output, dry=False):
     out, matrix = external(output), []
     reference=read(manifest)
     atomic = reference.get("mode") == ATOMIC
-    if reference["schema_version"] != (4 if atomic else 3) or reference["world_size"]!=world:
+    if world is None:
+        world = reference["world_size"]
+    if (world not in (WORLD_SIZES if atomic else (64,128,256))
+            or reference["schema_version"] != (4 if atomic else 3) or reference["world_size"]!=world):
         raise ValueError("reference manifest schema or world size mismatch")
     for path in reference["runs"]:
         s=read(path)
@@ -98,6 +102,10 @@ def generate(manifest, world, model, output, dry=False):
         if s["schema_version"] != reference["schema_version"] or s["mode"] != reference["mode"]:
             raise ValueError("reference run and manifest protocol differ")
         validate_spec(s)
+        if atomic:
+            applicable_intervals(s, POLICY_INTERVAL_S)
+            if world < 256 and (s["model_name"] != "8b" or s["case_id"] not in ("no_fault", "single_gpu")):
+                raise ValueError("small atomic matrix requires 8b no_fault and single_gpu")
         for duration in intervals(s):
             row = dict(reference_spec=str(Path(path).resolve()),reference_hash=stable_hash(s), D=duration,
                        run_id=f"chameleon-{s['model_name']}-{s['case_id']}-{s['mode']}-r{s['repeat_id']}-D{duration}")
@@ -107,7 +115,7 @@ def generate(manifest, world, model, output, dry=False):
     result = dict(schema_version=1,world_size=world,cluster=dict(nodes=world//8,controller_port=29631,
                   controller_interface="eno1",timeout_s=900), matrix=matrix, output_dir=str(out))
     if atomic:
-        expected = sum(6 if name == "14b" else 2 for name in MODELS if not model or name == model)
+        expected = 2 if world < 256 else sum(6 if name == "14b" else 2 for name in MODELS if not model or name == model)
         if len(matrix) != expected:
             raise ValueError("incomplete atomic256 reference matrix")
         matrix.sort(key=lambda r: "14b-single_gpu-" not in r["run_id"])

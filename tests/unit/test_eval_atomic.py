@@ -53,7 +53,8 @@ def test_atomic_matrix_and_cache_groups(suite):
         generate(manifest, 256, None, manifest.parent/"incomplete", dry=True)
 
 
-def test_atomic_allocation_and_idle_order(suite, tmp_path, monkeypatch):
+@pytest.mark.parametrize("count", [4, 8, 16, 32])
+def test_atomic_allocation_and_idle_order(suite, tmp_path, monkeypatch, count):
     driver = runpy.run_path(str(SCRIPTS/"atomic_launch.py"))
     table = "999 31 short\n888 32 enough\n97 40 equal\n102 40 chosen"
     hosts = ["a12r1n09", *(f"node{i:02}" for i in range(39))]
@@ -70,14 +71,16 @@ def test_atomic_allocation_and_idle_order(suite, tmp_path, monkeypatch):
                                                   for n in reversed(hosts)), stderr="")
     monkeypatch.setattr(subprocess, "check_output", query)
     monkeypatch.setattr(subprocess, "run", probe)
-    driver["select"](tmp_path,32,False)
+    driver["select"](tmp_path,count,False)
     result = read(tmp_path/"preflight/result.json")
-    assert result["job"] == "102" and result["nodes"] == [hosts[1], *hosts[3:34]]
-    from preflight import allocation
-    assert allocation("3 32 exact", 32) == ("3",32,"exact")
-    table = "999 31 short"
+    assert result["job"] == "102" and result["nodes"] == [hosts[1], *hosts[3:count+2]]
+    from preflight import allocation, idle_nodes
+    assert allocation(f"3 {count} exact", count) == ("3",count,"exact")
+    with pytest.raises(ValueError, match="eligible idle nodes"):
+        idle_nodes("\n".join(f"{n} BUSY" for n in hosts), hosts, count)
+    table = f"999 {count-1} short"
     with pytest.raises(ValueError, match="no eligible"):
-        driver["select"](tmp_path,32,False)
+        driver["select"](tmp_path,count,False)
     assert read(tmp_path/"preflight/result.json")["status"] == "blocked"
 
 
@@ -161,13 +164,14 @@ class FixtureRuntime:
     def __init__(self, spec):
         self.batch = spec["gbs"]
         self.step = 0
-        workers = tuple(WorkerIdentity(f"fixture-{r}",r,0) for r in range(256))
+        world = spec["world_size"]
+        workers = tuple(WorkerIdentity(f"fixture-{r}",r,0) for r in range(world))
         self.state = NS(workers=workers,generation=0)
-        self.topology = NS(ranks=workers, dp_size=16, location=lambda r:divmod(r,16),
+        self.topology = NS(ranks=workers, dp_size=world//16, location=lambda r:divmod(r,16),
                            config=NS(num_layers=40,per_token=False))
         self.processes = [NS(pid=r+1, kill=lambda:None, join=lambda t:None, is_alive=lambda:False,
-                             exitcode=-9) for r in range(256)]
-        self.ready = [{"device":r%8} for r in range(256)]
+                             exitcode=-9) for r in range(world)]
+        self.ready = [{"device":r%8} for r in range(world)]
         self.audit = {"clean":True}
 
     def __enter__(self):
@@ -216,6 +220,9 @@ def test_native_writer_roundtrips_all_ten_atomic_records(suite,tmp_path,monkeypa
                  config_id=stable_hash(parallel), layout_id=stable_hash(parallel))
         eval_run.measure(FixtureRuntime(s),s,1800,{"identity":"fixture"},1,out,m)
         assert m["status"] == "ok" and len(m["steps"]) == s["train_iters"]
+        assert m["policy_interval_s"] == 1800 and m["applicable_intervals_s"] == [600,1800,3600,7200,30960,78480]
+        if s["case_id"] == "single_gpu":
+            assert m["continuous_policy"] == {"rule":"all_survivors"}
         assert [step["iteration"] for step in m["steps"] if step["compute_s"] is None] == m["fault_steps"]
         assert [stage["window_iterations"] for stage in m["stages"]] == s["contract"]["steady_window"]
         assert [r["recovery_peak_bytes"] for r in m["recoveries"]] == [4096]*len(s["faults"])
@@ -285,6 +292,7 @@ def test_local_matrix_dry_run_never_calls_cluster_tools(suite,tmp_path):
     exports = [line for line in lines if "eval-export-contract" in line]
     training = [line for line in lines if " supervise " in line]
     assert len(exports) == 3 and len(training) == 10
+    assert all(any("/256g/"+model in line for line in exports) for model in ("8b","14b","32b"))
     for line in exports+training:
         for expected in ("run_owned_container.sh","--overlap","--rm","--init","RCCL_DELAY_UNLINK_SHM=1",
                          "NCCL_PXN_DISABLE=0","RCCL_PXN_GPU_BALANCE=1","TORCHINDUCTOR_CACHE_DIR=/tmp",

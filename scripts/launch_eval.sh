@@ -48,6 +48,8 @@ print(c["cluster"]["timeout_s"])
 print(s["mode"])
 print(r["reference_spec"])
 if s["mode"] == "atomic256":
+    if c["world_size"] != s["world_size"] or c["cluster"]["nodes"] * 8 != c["world_size"]:
+        raise ValueError("world size differs between the spec and launch configuration")
     for path, key in ((c["reference_manifest"], "manifest_sha256"),
             (pathlib.Path(os.environ["SOFT_REPO"])/"experiments/e2e_eval/config.py", "contract_source_sha256")):
         if hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest() != c[key]:
@@ -66,7 +68,7 @@ if [[ $mode == atomic256 ]]; then
     if ((dry)); then
         "${probe[@]}" --dry-run
         job='<job-by-size-then-id>'
-        hosts='<32-sorted-idle-nodes>'
+        hosts="<${nodes}-sorted-idle-nodes>"
         node0='<first-idle-node>'
     else
         if ! selection=$("${probe[@]}"); then

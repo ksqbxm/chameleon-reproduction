@@ -17,7 +17,7 @@ from .eval_config import (ATOMIC, candidates, check_reference_evidence, interval
                           layout_costs, layout_group, validate_spec, workload_contract)
 from .eval_data import KEYS, arrays, effective_count, external, read, save
 from .eval_profile import compose
-from .eval_record import measurement_header
+from .eval_record import measurement_header, survivor_policy
 from .plan_cache import PlanCache
 from .qwen import QwenConfig
 from .runtime import DistributedRuntime, SymmetricTopology
@@ -316,9 +316,8 @@ def measure(rt, spec, D, profile, budget, root, result):
                         [s["window_iterations"] for s in result["stages"]] == windows)
             if not complete:
                 result["issues"].append("incomplete atomic progress, steady windows or worker cleanup")
-            if spec["case_id"] == "single_gpu" and records and complete:
-                if set(records[0]["active_ranks"]) == set(range(spec["world_size"])) - set(records[0]["failed_ranks"]):
-                    result["continuous_policy"] = {"rule":"all_survivors"}
+            if spec["case_id"] == "single_gpu" and complete:
+                result["continuous_policy"] = survivor_policy(spec, records)
         result["status"]="ok" if spec["mode"]=="smoke" or complete else "incomplete"
 
 

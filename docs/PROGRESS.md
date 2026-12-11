@@ -1294,3 +1294,11 @@ python -m pytest -q tests/unit --device cpu
 ```
 
 本轮在 CPU 夹具上验证了两个框架读取相同样本及有效配置，10 份合成记录均通过 SOFT `import-measurements`。dry-run 展开 3 条容器导出命令及 10 条训练命令。DCU 上的布局、峰值显存、吞吐与恢复耗时留待实测。
+
+## 2026-12-11 · Chameleon 四级 Weak Scaling
+
+实现了[四级扩展性计划](chameleon_weak_scaling_plan.md)。两个 CLI 从 manifest/config 推导规模并校验显式参数。缓存按 `{world_size}g/{model}` 发布。v4 记录区分 `policy_interval_s=1800` 和六个 `applicable_intervals_s`，成功的 single_gpu 记录核对物理 rank 后声明 `all_survivors`。旧 256 卡单档记录依据运行 manifest 和恢复决策证据另存六档导出。
+
+本地 `python -B -m pytest -p no:cacheprovider -q tests/unit --device cpu` 通过 948 项。独立 CLI dry-run 在 32、64、128 卡分别展开 1 条缓存导出和 2 条训练命令，在 256 卡展开 3 条缓存导出和 10 条训练命令。测试使用合成观测，设备分配与节点状态由夹具提供。7 个 Python 文件经内存 AST 解析，启动脚本通过 Git Bash 语法校验。
+
+256 卡回归使用 SOFT `ffae5aa` 的独立本地快照。三个新规模使用预期合同夹具。四规模冻结合同的真实导入、simulate、report 及 24 个单故障结果点待 SOFT 提供冻结提交后验证。

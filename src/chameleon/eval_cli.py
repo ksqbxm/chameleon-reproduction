@@ -9,6 +9,7 @@ import sys
 from .contracts import stable_hash
 from .eval_config import check_reference_evidence, generate, workload_contract
 from .eval_data import external, read, save
+from .eval_record import POLICY_INTERVAL_S, WORLD_SIZES, applicable_intervals, projection_record
 
 
 def report_groups(soft_root, manifest_path, groups, no_plots):
@@ -17,13 +18,15 @@ def report_groups(soft_root, manifest_path, groups, no_plots):
     output=external(manifest["output_dir"])
     specs=[read(p) for p in manifest["runs"]]
     comparison, coverage, layouts = [], [], {}
+    previous_imports = {p: read(p) for p in (output/"imports").glob("*.json")}
+    retained = []
     keys=("model_name","world_size","case_id","repeat_id","mode")
     for name in groups:
         group=read(name)
         for skipped in group.get("unmeasured",[]):
             s=read(skipped["reference_spec"])
             coverage.append(dict(measurement=None,comparison=False,status="not_run",group=str(name),
-                                 run_id=skipped["run_id"],applicable_intervals_s=[skipped["D"]],
+                                 run_id=skipped["run_id"],applicable_intervals_s=applicable_intervals(s, skipped["D"]),
                                  reason=skipped["reason"],evidence=skipped["evidence"],
                                  **{k:s[k] for k in keys}))
         selected=set(group["comparison"])
@@ -37,14 +40,35 @@ def report_groups(soft_root, manifest_path, groups, no_plots):
                 raise ValueError(f"attempt differs from SOFT workload: {path}")
             # A pre-layout failure has no observed TP/PP/DP tuple for the v4 importer.
             included=path in selected and (m["mode"] != "atomic256" or m["layout_id"] is not None)
+            import_path = path
+            export = m
+            advertised = m["applicable_intervals_s"]
+            if included and m["mode"] == "atomic256":
+                row = dict(run_id=m["run_id"], D=POLICY_INTERVAL_S, reference_hash=stable_hash(reference))
+                export = projection_record(reference, row, m, path)
+                advertised = export["applicable_intervals_s"]
+                if export is not m:
+                    import_path = Path(path).with_name("measurements.scalability.json")
+                    save(import_path, export)
+                    if m in previous_imports.values():
+                        # The old import already owns its D slot. Import only the five new slots.
+                        if export.get("continuous_policy") != m.get("continuous_policy"):
+                            raise ValueError("old imported D=1800 slot lacks its survivor policy; "
+                                             "import the full verified export in a fresh SOFT output directory")
+                        retained.append(m)
+                        export = dict(export, applicable_intervals_s=[
+                            d for d in export["applicable_intervals_s"] if d not in m["applicable_intervals_s"]])
+                        import_path = Path(path).with_name("measurements.additional-intervals.json")
+                        save(import_path, export)
             coverage.append(dict(measurement=path,comparison=included,group=str(name),
-                                 **{k:m[k] for k in (*keys,"run_id","layout_id","applicable_intervals_s","status")},
+                                 **{k:m[k] for k in (*keys,"run_id","layout_id","status")},
+                                 applicable_intervals_s=advertised,
                                  parallel_identity=m["parallel_identity"],error_evidence=m.get("error_evidence"),
                                  issues=m.get("issues",[]),capacity_trials=[
                                      {k:r[k] for k in ("layout_id","pp","status","error_evidence","directory","source") if k in r}
                                      for r in m.get("pp_search",[])]))
             if included:
-                comparison.append((path,m,reference))
+                comparison.append((import_path,export,reference))
     save(output/"coverage"/"chameleon-coverage.json",coverage)
     for path,m,reference in comparison:
         if m["status"] in ("ok","aborted"):
@@ -53,9 +77,8 @@ def report_groups(soft_root, manifest_path, groups, no_plots):
         if m["layout_id"] is not None and layouts.setdefault(cohort,m["layout_id"])!=m["layout_id"]:
             raise ValueError(f"inconsistent frozen layout in comparison: {path}")
     # SOFT simulates every imported row, including any left from previous reports.
-    selected_rows=[m for _,m,_ in comparison]
-    for path in (output/"imports").glob("*.json"):
-        previous=read(path)
+    selected_rows=[m for _,m,_ in comparison] + retained
+    for path, previous in previous_imports.items():
         if previous["method"]=="chameleon" and previous not in selected_rows:
             raise ValueError(f"existing Chameleon import outside selected comparison: {path}")
     for path,_,_ in comparison:
@@ -69,7 +92,7 @@ def main(argv):
     commands=parser.add_subparsers(dest="command",required=True)
     conf=commands.add_parser("eval-config")
     conf.add_argument("--manifest",required=True)
-    conf.add_argument("--world-size",type=int,choices=(64,128,256),default=128)
+    conf.add_argument("--world-size",type=int,choices=WORLD_SIZES,help="defaults to the SOFT manifest size")
     conf.add_argument("--model",choices=("8b","14b","32b"))
     conf.add_argument("--pp-policy",choices=("min-feasible",),default="min-feasible")
     conf.add_argument("--dry-run",action="store_true")

@@ -14,10 +14,15 @@ class ProcessAuditError(RuntimeError):
         self.audit = audit
 
 
-def write_json_atomic(path, payload) -> None:
+def write_json_atomic(path, payload, *, fsync=False) -> None:
     destination = Path(path)
     temporary = destination.with_suffix(".tmp")
-    temporary.write_text(json.dumps(payload, allow_nan=False), encoding="utf-8")
+    encoded = json.dumps(payload, allow_nan=False)
+    with temporary.open("w", encoding="utf-8") as stream:
+        stream.write(encoded)
+        if fsync:
+            stream.flush()
+            os.fsync(stream.fileno())
     temporary.replace(destination)
 
 

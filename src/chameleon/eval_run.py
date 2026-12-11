@@ -19,6 +19,7 @@ from .eval_data import KEYS, arrays, effective_count, external, read, save
 from .eval_profile import compose
 from .eval_record import measurement_header, survivor_policy
 from .plan_cache import PlanCache
+from .process_control import write_json_atomic
 from .qwen import QwenConfig
 from .runtime import DistributedRuntime, SymmetricTopology
 from .state_sources import MissingSurvivorSourceError
@@ -164,7 +165,7 @@ def measure(rt, spec, D, profile, budget, root, result):
                 if atomic:
                     row.update(batch_verified=True, gbs_consistent=True, samples_per_s=row["samples"]/wall)
                     if iteration == spec["train_iters"]:
-                        save(root/"terminal-commit.json", {"iteration":iteration})
+                        write_json_atomic(root/"terminal-commit.json", {"iteration":iteration}, fsync=True)
                 result["progress_highwater"]=iteration
                 if pending is not None:
                     if pending["iteration"]+1!=iteration or reply["sample_ids"][0]!=(iteration-1)*spec["gbs"]:

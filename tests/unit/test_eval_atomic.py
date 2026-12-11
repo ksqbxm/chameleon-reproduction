@@ -1,4 +1,5 @@
 """Atomic256 CPU contracts. All observations and scheduler responses here are fixtures."""
+from contextlib import nullcontext
 from pathlib import Path
 import json
 import os
@@ -258,6 +259,7 @@ def test_supervisor_accounts_for_node_exit(tmp_path,exit_code,expected):
     child = """
 import pathlib, sys, time
 p=pathlib.Path(sys.argv[1])
+assert (p/'measurements').is_dir()
 (p/'train-ready.json').touch()
 time.sleep(.1)
 (p/'terminal-commit.json').touch()
@@ -265,11 +267,58 @@ time.sleep(.15)
 (p/'measurements/pending.json').write_text('{"status":"ok","issues":[]}')
 sys.exit(int(sys.argv[2]))
 """
-    pending.parent.mkdir()
     assert supervisor(tmp_path,[sys.executable,"-c",child,str(tmp_path),str(exit_code)],None,None) == exit_code
     m = read(pending.with_name("measurements.json"))
     assert m["status"] == expected and not pending.exists()
     assert m["lifecycle"]["init_s"] >= 0 and m["lifecycle"]["teardown_s"] > 0
+
+
+def test_terminal_commit_is_synced_before_publication(tmp_path, monkeypatch):
+    marker = tmp_path/"terminal-commit.json"
+    synced = []
+    fsync = os.fsync
+    def check_sync(fd):
+        assert not marker.exists()
+        assert os.fstat(fd).st_size > 0
+        synced.append(read(marker.with_suffix(".tmp")))
+        fsync(fd)
+    monkeypatch.setattr(os, "fsync", check_sync)
+    spec = dict(mode=ATOMIC, world_size=32, gbs=1, case_id="no_fault", train_iters=1, faults=[],
+                contract=dict(steady_window=[[1]], seq_length=2048))
+    result = dict(run_id="local", status="blocked", issues=[], recoveries=[])
+    eval_run.measure(FixtureRuntime(spec), spec, 1800, {}, 1, tmp_path, result)
+    assert synced == [read(marker)] == [{"iteration": 1}]
+
+
+@pytest.mark.parametrize("visible", [True, False], ids=["delayed-marker", "missing-marker"])
+def test_supervisor_terminal_visibility_grace(tmp_path, monkeypatch, visible):
+    supervisor = runpy.run_path(str(SCRIPTS/"atomic_launch.py"))["supervise"]
+    terminal = tmp_path/"terminal-commit.json"
+    pending = tmp_path/"measurements/pending.json"
+    epoch = 1_700_000_000
+    clock = NS(now=0.)
+    def launch(argv):
+        (tmp_path/"train-ready.json").touch()
+        save(pending, {"status": "ok", "issues": []})
+        return nullcontext(NS(poll=lambda: 0 if clock.now >= 1 else None))
+    def sleep(seconds):
+        clock.now += seconds
+        assert clock.now <= 3.000001  # Exit at 1s, grace ends at 3s.
+        if visible and clock.now >= 1.2 and not terminal.exists():
+            terminal.touch()
+            os.utime(terminal, (epoch + .75, epoch + .75))
+    monkeypatch.setitem(supervisor.__globals__, "subprocess", NS(Popen=launch))
+    monkeypatch.setitem(supervisor.__globals__, "time",
+                        NS(monotonic=lambda: clock.now, time=lambda: epoch + clock.now, sleep=sleep))
+    rc = supervisor(tmp_path, ["local"], None, None)
+    record = read(pending.with_name("measurements.json"))
+    if visible:
+        assert rc == 0 and record["status"] == "ok"
+        assert record["lifecycle"]["teardown_s"] == pytest.approx(.25)
+    else:
+        assert clock.now == pytest.approx(3.)
+        assert rc != 0 and record["status"] == "failed"
+        assert record["lifecycle"]["teardown_s"] is None
 
 
 def test_local_matrix_dry_run_never_calls_cluster_tools(suite,tmp_path):

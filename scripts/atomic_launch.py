@@ -30,12 +30,22 @@ def select(directory, count, dry, job=None, hosts=None):
     print(job, ",".join(nodes))
 
 
+def _marker_mtime(path, clock_offset, earliest, latest):
+    try:
+        mtime = path.stat().st_mtime
+    except FileNotFoundError:
+        return None
+    # Bound the filesystem timestamp to the observed run in case the node clocks differ.
+    return max(earliest, min(latest, mtime + clock_offset))
+
+
 def supervise(directory, argv, config, run_id):
     pending = directory / "measurements/pending.json"
     ready = directory / "train-ready.json"
     terminal = directory / "terminal-commit.json"
     if any(p.exists() for p in (ready, terminal, pending, pending.with_name("measurements.json"))):
         raise FileExistsError(directory)
+    pending.parent.mkdir(parents=True, exist_ok=True)
     begin = time.monotonic()
     ready_at = terminal_at = None
     with subprocess.Popen(argv) as step:
@@ -45,17 +55,34 @@ def supervise(directory, argv, config, run_id):
             while True:
                 rc = step.poll()
                 now = time.monotonic()
+                if rc is not None:
+                    exited_at = now
+                    clock_offset = exited_at - time.time()
+                    break
                 if ready_at is None and ready.exists():
                     ready_at = now
                 if terminal_at is None and terminal.exists():
                     terminal_at = now
-                if rc is not None:
-                    break
                 time.sleep(.05)
         finally:
             if step.poll() is None:
                 step.terminate()
             signal.signal(signal.SIGTERM, previous)
+    source = "supervisor monotonic marker receipt, srun launch through owned container exit"
+    if ready_at is None or terminal_at is None:
+        source += " (post-exit marker mtime fallback)"
+        deadline = exited_at + 2
+        while True:
+            if ready_at is None:
+                latest = exited_at if terminal_at is None else terminal_at
+                ready_at = _marker_mtime(ready, clock_offset, begin, latest)
+            if terminal_at is None:
+                earliest = begin if ready_at is None else ready_at
+                terminal_at = _marker_mtime(terminal, clock_offset, earliest, exited_at)
+            remaining = deadline - time.monotonic()
+            if (ready_at is not None and terminal_at is not None) or remaining <= 0:
+                break
+            time.sleep(min(.05, remaining))
     if pending.is_file():
         m = read(pending)
     else:
@@ -63,8 +90,8 @@ def supervise(directory, argv, config, run_id):
         m = measurement_header(read(row["reference_spec"]), row, directory)
         m.update(status="failed", issues=[f"step exited {rc} without a controller record"])
     m["lifecycle"] = dict(init_s=None if ready_at is None else ready_at-begin,
-                          teardown_s=None if terminal_at is None else now-terminal_at,
-                          source="supervisor monotonic marker receipt, srun launch through owned container exit")
+                          teardown_s=None if terminal_at is None else exited_at-terminal_at,
+                          source=source)
     if m["status"] in ("ok","aborted") and (rc or ready_at is None or m["status"] == "ok" and terminal_at is None):
         m["status"] = "failed"
         m["issues"].append(f"incomplete supervisor lifecycle or node exit {rc}")

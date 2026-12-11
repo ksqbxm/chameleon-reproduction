@@ -12,7 +12,7 @@ import pytest
 from chameleon import eval_cli, eval_config, eval_run
 from chameleon.contracts import stable_hash
 from chameleon.eval_io import read, save
-from chameleon.eval_record import measurement_header, projection_record
+from chameleon.eval_record import applicable_intervals, measurement_header, projection_record
 from test_eval_atomic import FixtureRuntime, SCRIPTS
 
 
@@ -25,7 +25,7 @@ def reference_manifest(root, world):
         fault = case == "single_gpu"
         faults = [dict(event_id=0, iteration=2, inject_step=3, kill_ranks=[13])] if fault else []
         contract = dict(world_size=world, gbs=world, seq_length=2048, recompute=None,
-                        mtbf_s=[d*256//world for d in REFERENCE], fault_trace_hash=stable_hash(faults),
+                        mtbf_s=REFERENCE, fault_trace_hash=stable_hash(faults),
                         measurement_semantics="atomic256", steady_window=[[], [5,6,7]] if fault else [[3,4,5]])
         spec = dict(schema_version=4, mode="atomic256", world_size=world, model_name="8b", method="soft",
                     model={"tp":4,"pp":4}, case_id=case, repeat_id=0, seed=1234, fault_seed=1234,
@@ -38,6 +38,20 @@ def reference_manifest(root, world):
     manifest = root/"manifest.json"
     save(manifest, dict(mode="atomic256", schema_version=4, world_size=world, runs=runs, output_dir=str(root)))
     return manifest
+
+
+@pytest.mark.parametrize("world", [32, 64, 128, 256])
+def test_applicable_intervals_accepts_scaled_contract(world):
+    expected = [d * 256 // world for d in REFERENCE]
+    spec = dict(mode="atomic256", world_size=world, contract={"mtbf_s": expected})
+    assert applicable_intervals(spec, 1800) == expected
+
+
+def test_applicable_intervals_rejects_mixed_scales():
+    mixed = [REFERENCE[0] * 8, *REFERENCE[1:]]
+    spec = dict(mode="atomic256", world_size=32, contract={"mtbf_s": mixed})
+    with pytest.raises(ValueError, match="mtbf_s"):
+        applicable_intervals(spec, 1800)
 
 
 @pytest.fixture

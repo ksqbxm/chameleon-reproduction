@@ -18,8 +18,8 @@ def applicable_intervals(spec, policy_interval):
     if world not in WORLD_SIZES or policy_interval != POLICY_INTERVAL_S:
         raise ValueError("atomic projection requires a supported world size and D=1800 policy")
     expected = [d * 256 // world for d in REFERENCE_INTERVALS]
-    if spec["contract"]["mtbf_s"] != expected:
-        raise ValueError("SOFT mtbf_s differs from the scaled reference intervals")
+    if spec["contract"]["mtbf_s"] not in (list(REFERENCE_INTERVALS), expected):
+        raise ValueError("SOFT mtbf_s must match the reference or world-size-scaled intervals")
     return expected
 
 

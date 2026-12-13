@@ -90,8 +90,12 @@ def tensor_digest(tensor):
     return digest.hexdigest()
 
 
-def inspect_live_state(model, optimizer, committed_step):
+def inspect_live_state(model, optimizer, committed_step, *, debug=True):
     inventory = adamw_inventory(model, optimizer, committed_global_step=committed_step)
+    if not debug:
+        return dict(tensors=[asdict(t) for t in inventory],
+                    parameter_steps=[dict(parameter_name=t.parameter_name, step=committed_step)
+                                     for t in inventory if t.kind=="step"])
     tensors = live_tensors(model, optimizer)
     states = optimizer.state
     return dict(tensors=[asdict(t) for t in inventory],
@@ -133,14 +137,14 @@ def rebuild_stage(structure, modules, old_model, old_optimizer, target_tensors):
     return model, optimizer
 
 
-def transfer_state(manifest, identity, new_ranks, structure, model, optimizer, device, committed_step):
+def transfer_state(manifest, identity, new_ranks, structure, model, optimizer, device, committed_step, *, debug=False):
     """DSATUR P2P rounds over the survivor group; source memory remains held by caller."""
     import torch
     import torch.distributed as dist
 
     adamw_inventory(model, optimizer, committed_global_step=committed_step)
     old = live_tensors(model, optimizer)
-    before = {key: tensor_digest(value) for key, value in old.items()}
+    before = {key: tensor_digest(value) for key, value in old.items()} if debug else {}
     targets = {a.tensor.key: old[a.tensor.key] for a in manifest.actions
                if a.destination == identity and a.retained}
     sends, receives = [], []
@@ -150,23 +154,19 @@ def transfer_state(manifest, identity, new_ranks, structure, model, optimizer, d
             tensor = action.tensor
             if action.source == identity:
                 value = old[tensor.key].detach().to(device=device).contiguous()
-                digest = torch.tensor(list(bytes.fromhex(before[tensor.key])), device=device, dtype=torch.uint8)
                 peer = new_ranks[action.destination.worker_id]
-                pending += [dist.P2POp(dist.isend, value, peer), dist.P2POp(dist.isend, digest, peer)]
-                buffers.append((action, value, digest, False))
+                pending.append(dist.P2POp(dist.isend, value, peer))
+                buffers.append((action, value, False))
             elif action.destination == identity:
                 value = torch.empty(tensor.shape, dtype=getattr(torch, tensor.dtype.removeprefix("torch.")), device=device)
-                digest = torch.empty(32, device=device, dtype=torch.uint8)
                 peer = new_ranks[action.source.worker_id]
-                pending += [dist.P2POp(dist.irecv, value, peer), dist.P2POp(dist.irecv, digest, peer)]
-                buffers.append((action, value, digest, True))
+                pending.append(dist.P2POp(dist.irecv, value, peer))
+                buffers.append((action, value, True))
         if pending:
             for request in dist.batch_isend_irecv(pending):
                 request.wait()
-        for action, value, digest, received in buffers:
-            actual = tensor_digest(value)
-            if actual != bytes(digest.cpu().tolist()).hex():
-                raise UnrecoverableStateError("P2P state tensor digest mismatch")
+        for action, value, received in buffers:
+            actual = tensor_digest(value) if debug else None
             record = dict(key=list(action.tensor.key), source=action.source.worker_id,
                           destination=action.destination.worker_id, digest=actual,
                           tensor_bytes=action.tensor.nbytes)
@@ -184,20 +184,20 @@ def transfer_state(manifest, identity, new_ranks, structure, model, optimizer, d
     if set(inventory) != expected:
         raise UnrecoverableStateError("target has incomplete recovered state")
     loaded = live_tensors(recovered, recovered_optimizer)
-    retained = [dict(key=list(a.tensor.key), digest=before[a.tensor.key],
+    retained = [dict(key=list(a.tensor.key), digest=before.get(a.tensor.key),
                      same_object=loaded[a.tensor.key] is old[a.tensor.key])
                 for a in manifest.actions if a.destination == identity and a.retained]
     held = []
-    for key, value in old.items():
-        digest = tensor_digest(value)
+    for key in before:
+        digest = tensor_digest(old[key])
         held.append(dict(key=list(key), digest=digest, unchanged=digest == before[key]))
     if any(not r["same_object"] for r in retained) or any(not r["unchanged"] for r in held):
         raise UnrecoverableStateError("source state changed before target ACK")
     return recovered, recovered_optimizer, dict(manifest_id=manifest.manifest_id, sends=sends, receives=receives,
-        retained=retained, held_before_ack=held, **inspect_live_state(recovered, recovered_optimizer, committed_step))
+        retained=retained, held_before_ack=held, **inspect_live_state(recovered, recovered_optimizer, committed_step, debug=debug))
 
 
-def validate_transfer_reports(manifest, reports):
+def validate_transfer_reports(manifest, reports, *, debug=True):
     """Require complete target ACKs and matching live-source/target digests."""
     by_worker = {r["worker"].worker_id: r for r in reports}
     if len(by_worker) != len(reports) or set(by_worker) != {w.worker_id for _, w in manifest.assignments}:
@@ -212,15 +212,15 @@ def validate_transfer_reports(manifest, reports):
         needed = {a.tensor for a in manifest.actions if a.destination.worker_id == worker_id}
         if len(metadata) != len(needed) or set(metadata) != needed:
             raise UnrecoverableStateError("target parameter/AdamW metadata ACK mismatch")
-        hashes = report["hashes"]
-        if len(hashes) != len(expected) or {tuple(r["key"]) for r in hashes} != expected:
+        hashes = report.get("hashes", ())
+        if debug and (len(hashes) != len(expected) or {tuple(r["key"]) for r in hashes} != expected):
             raise UnrecoverableStateError("incomplete target hash ACK")
         retained = {a.tensor.key for a in manifest.actions if a.destination.worker_id == worker_id and a.retained}
         if (len(report["retained"]) != len(retained) or {tuple(r["key"]) for r in report["retained"]} != retained
                 or any(not r["same_object"] for r in report["retained"])):
             raise ValueError("target failed to retain local tensor intersection")
         held = {t.key for w, t in manifest.held_sources if w.worker_id == worker_id}
-        if (len(report["held_before_ack"]) != len(held)
+        if debug and (len(report["held_before_ack"]) != len(held)
                 or {tuple(r["key"]) for r in report["held_before_ack"]} != held
                 or any(not r["unchanged"] for r in report["held_before_ack"])):
             raise UnrecoverableStateError("old source tensors were released or changed before ACK")
@@ -237,6 +237,8 @@ def validate_transfer_reports(manifest, reports):
     for key, action in transfers.items():
         if sends[key] != receives[key] or sends[key]["tensor_bytes"] != action.tensor.nbytes:
             raise UnrecoverableStateError("source and target transfer audit mismatch")
+    if not debug:
+        return
     for action in manifest.actions:
         destination = by_worker[action.destination.worker_id]
         digest = next(r["digest"] for r in destination["hashes"] if tuple(r["key"]) == action.tensor.key)

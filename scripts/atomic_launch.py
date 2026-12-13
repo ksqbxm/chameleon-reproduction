@@ -1,6 +1,7 @@
 """Login-node supervision for atomic256. Only the node step starts containers."""
 import argparse
 import json
+import os
 from pathlib import Path
 import signal
 import subprocess
@@ -42,6 +43,22 @@ def _marker_mtime(path, clock_offset, earliest, latest):
     return max(earliest, min(latest, mtime + clock_offset))
 
 
+def _controller_commit(record, config, run_id, clock_offset, ready_at, exited_at):
+    """Accept a missing terminal marker only with matching, complete controller evidence."""
+    stamp = record.get("terminal_commit_wall_ns")
+    if (type(stamp) is not int or ready_at is None or not run_id or record.get("run_id") != run_id
+            or record["status"] != "ok"):
+        return None
+    committed_at = stamp / 1e9 + clock_offset
+    if not ready_at <= committed_at <= exited_at:
+        return None
+    row = next(r for r in read(config)["matrix"] if r["run_id"] == run_id)
+    last = read(row["reference_spec"])["train_iters"]
+    if (record.get("progress_highwater") == last and
+            [s["iteration"] for s in record.get("steps", [])] == list(range(1, last+1))):
+        return committed_at
+
+
 def supervise(directory, argv, config, run_id):
     pending = directory / "measurements/pending.json"
     ready = directory / "train-ready.json"
@@ -72,22 +89,33 @@ def supervise(directory, argv, config, run_id):
                 step.terminate()
             signal.signal(signal.SIGTERM, previous)
     source = "supervisor monotonic marker receipt, srun launch through owned container exit"
-    if ready_at is None or terminal_at is None:
-        source += " (post-exit marker mtime fallback)"
-        deadline = exited_at + 2
-        while True:
-            if ready_at is None:
-                latest = exited_at if terminal_at is None else terminal_at
-                ready_at = _marker_mtime(ready, clock_offset, begin, latest)
-            if terminal_at is None:
-                earliest = begin if ready_at is None else ready_at
-                terminal_at = _marker_mtime(terminal, clock_offset, earliest, exited_at)
-            remaining = deadline - time.monotonic()
-            if (ready_at is not None and terminal_at is not None) or remaining <= 0:
-                break
-            time.sleep(min(.05, remaining))
-    if pending.is_file():
+    # Refresh both NFS directories after exit. A cached negative lookup on
+    # pending.json can outlive either marker. Never count retries as teardown.
+    deadline = exited_at + 2
+    while True:
+        os.listdir(directory)
+        os.listdir(pending.parent)
+        if ready_at is None:
+            latest = exited_at if terminal_at is None else terminal_at
+            ready_at = _marker_mtime(ready, clock_offset, begin, latest)
+            if ready_at is not None:
+                source += " (post-exit train-ready mtime fallback)"
+        if terminal_at is None:
+            earliest = begin if ready_at is None else ready_at
+            terminal_at = _marker_mtime(terminal, clock_offset, earliest, exited_at)
+            if terminal_at is not None:
+                source += " (post-exit terminal-commit mtime fallback)"
+        published = pending.is_file()
+        remaining = deadline - time.monotonic()
+        if (published and ready_at is not None and terminal_at is not None) or remaining <= 0:
+            break
+        time.sleep(min(.05, remaining))
+    if published:
         m = read(pending)
+        if terminal_at is None and rc == 0:
+            terminal_at = _controller_commit(m, config, run_id, clock_offset, ready_at, exited_at)
+            if terminal_at is not None:
+                source += " (controller terminal_commit_wall_ns fallback)"
     else:
         row = next(r for r in read(config)["matrix"] if r["run_id"] == run_id)
         m = measurement_header(read(row["reference_spec"]), row, directory)

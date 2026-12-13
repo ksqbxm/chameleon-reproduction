@@ -108,6 +108,8 @@ def main(argv):
     run.add_argument("--inter-fault-duration-s",type=float)
     run.add_argument("--faults",type=Path)
     run.add_argument("--dry-run",action="store_true")
+    debug=run.add_mutually_exclusive_group()
+    debug.add_argument("--debug-validate-state",action="store_true",help="untimed recovery hash validation only")
     for cmd in (conf,exp,run):
         cmd.add_argument("--output-dir",required=True,type=Path)
     report=commands.add_parser("eval-report")
@@ -157,7 +159,7 @@ def main(argv):
              port=cluster["controller_port"],timeout_s=cluster["timeout_s"],artifact_dir=str(out/"control"))
         try:
             launcher.start()
-            result=run(args.config,args.run_id,args.cache_dir,out,launcher,args.after_recovery_oom)
+            result=run(args.config,args.run_id,args.cache_dir,out,launcher,args.after_recovery_oom,debug_validate_state=args.debug_validate_state)
         finally:
             launcher.close()
         print(json.dumps({"status":result["status"],"output":str(out)}))

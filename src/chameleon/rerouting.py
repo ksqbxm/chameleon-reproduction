@@ -116,7 +116,8 @@ def train_rerouted_step(topology, rank, model, optimizer, pp_group, owner_groups
     optimizer.zero_grad(set_to_none=True)
     dist.barrier()
     _synchronize(device)
-    start = time.monotonic()
+    if origin is not None:
+        start = time.monotonic()
     incoming, graphs, losses, consumed = {}, {}, {}, []
     trace, communication = [], []
     for round_id, operations in enumerate(execution_rounds(topology)):
@@ -125,7 +126,8 @@ def train_rerouted_step(topology, rank, model, optimizer, pp_group, owner_groups
             p, s, mb, kind = op.key
             if topology.task_rank(p, s, mb) != rank:
                 continue
-            left = time.monotonic() - origin
+            if origin is not None:
+                left = time.monotonic() - origin
             if kind == "forward":
                 batch = make_batch(batches[p][mb], model.config, device=device) if s in (0, topology.pp_size - 1) else None
                 if s == 0 and hasattr(batch,"witnesses"):
@@ -145,9 +147,10 @@ def train_rerouted_step(topology, rank, model, optimizer, pp_group, owner_groups
                     output.backward(incoming.pop(op.key))
                 if s:
                     outgoing[op.key] = inputs.grad
-            _synchronize(device)
             trace.append(dict(_task_fields(topology, batches, p, s, mb), kind=kind,
-                              phase=op.phase, round=round_id, start_s=left, end_s=time.monotonic() - origin))
+                              phase=op.phase, round=round_id))
+            if origin is not None:
+                trace[-1].update(start_s=left, end_s=time.monotonic() - origin)
 
         # All endpoints post transfers in the same order, including multiple messages per peer.
         pending, rows = [], []
@@ -176,23 +179,28 @@ def train_rerouted_step(topology, rank, model, optimizer, pp_group, owner_groups
                              action="send" if sending else "recv", rank=rank, peer_rank=peer,
                              worker_id=topology.ranks[rank].worker_id, peer_worker_id=topology.ranks[peer].worker_id,
                              shape=list(tensor.shape), dtype=str(dtype), device=str(device),
-                             tensor_bytes=tensor.numel() * tensor.element_size(), round=round_id,
-                             start_s=time.monotonic() - origin))
+                             tensor_bytes=tensor.numel() * tensor.element_size(), round=round_id))
+            if origin is not None:
+                rows[-1]["start_s"] = time.monotonic() - origin
         if pending:
             for request in dist.batch_isend_irecv(pending):
                 request.wait()
-            _synchronize(device)
-        communication.extend(dict(row, end_s=time.monotonic() - origin) for row in rows)
+            if origin is not None:
+                end = time.monotonic() - origin
+                for row in rows:
+                    row["end_s"] = end
+        communication.extend(rows)
         # No rank advances into another round while an edge in this round is in flight.
         dist.barrier()
-        _synchronize(device)
     if incoming or graphs:
         raise RuntimeError("routing left in-flight tensors or autograd graphs")
-    pipeline_s = time.monotonic() - start
+    if origin is not None:
+        pipeline_s = time.monotonic() - start
     count = sum(len(batches[p][mb]) for p, mb in losses)
     synced, allreduces, global_loss = _complete_update(topology, rank, model, optimizer, owner_groups,
                                                       tuple(losses.values()), count, origin)
-    completed_s = time.monotonic() - origin
+    if origin is not None:
+        completed_s = time.monotonic() - origin
     pipeline, stage = topology.location(rank)
     forward_tasks = [row for row in trace if row["kind"] == "forward"]
     report = dict(pid=os.getpid(), pipeline=pipeline, stage=stage,
@@ -203,8 +211,10 @@ def train_rerouted_step(topology, rank, model, optimizer, pp_group, owner_groups
                   loss_batches=[dict(_task_fields(topology, batches, p, topology.pp_size - 1, mb), loss_sum=loss.item())
                                 for (p, mb), loss in losses.items()],
                   loss_global_sum=global_loss[0].item(), global_sample_count=int(global_loss[1].item()),
-                  pipeline_wall_time_s=pipeline_s, training_wall_time_s=completed_s - (start - origin),
-                  optimizer_completed_s=completed_s, device=str(device), backend=dist.get_backend(), profile_step=None)
+                  device=str(device), backend=dist.get_backend(), profile_step=None)
+    if origin is not None:
+        report.update(pipeline_wall_time_s=pipeline_s, training_wall_time_s=completed_s - (start - origin),
+                      optimizer_completed_s=completed_s)
     if hasattr(model.config,"family"):
         report["consumed_samples"] = consumed
     _capture_worker_state(model, optimizer, capture_path)

@@ -37,6 +37,12 @@ def test_stage_local_training_and_live_master(tmp_path, device):
                 loss.backward()
             actual=runtime.train_step()
             assert abs(actual["loss_global_sum"]-sum(losses))<1e-4
+            for report in actual["reports"]:
+                profiling = step == 1
+                assert ("optimizer_completed_s" in report) == profiling
+                for field in ("trace", "communication", "allreduces"):
+                    assert report[field]
+                    assert all(("start_s" in row) == ("end_s" in row) == profiling for row in report[field])
             grads={name:optimizer.grads[p]/4 for name,p in stage.named_parameters()}
             norm=sum(g.norm().square() for g in grads.values()).sqrt()
             clip=(1/(norm+1e-6)).clamp(max=1)
@@ -88,7 +94,8 @@ def _profile_qwen(tmp_path, device, dp, train_iters):
     return c, layout, profile
 
 
-def test_atomic_single_failure_before_step_three(tmp_path):
+@pytest.mark.parametrize("validate", [False, True])
+def test_atomic_single_failure_before_step_three(tmp_path, validate):
     from chameleon.eval_run import measure, runtime
 
     c, layout, profile = _profile_qwen(tmp_path, "cpu", dp=2, train_iters=7)
@@ -97,10 +104,24 @@ def test_atomic_single_failure_before_step_three(tmp_path):
                 contract=dict(steady_window=[[], [5, 6, 7]], seq_length=c.sequence_length))
     result = dict(run_id="cpu-single_gpu", status="incomplete", issues=[], recoveries=[],
                   evidence_identity={"sample_anchors": {}})
+    if validate:
+        result.update(kind="diagnostic",diagnostic="validate_state")
     rt = runtime(c, layout, tmp_path/"actual", "cpu", None)
     measure(rt, spec, 1800, profile, 10**9, tmp_path, result)
     assert result["status"] == "ok" and rt.audit["clean"]
     recovery, = rt.recoveries
+    assert result["precomputed_single_failures"] == 4 and result["precompute_s"] > 0
+    rec, = result["recoveries"]
+    assert rec["candidate_cache_hits"] == {"rerouting": True, "dynamic": True}
+    if validate:
+        assert rec["validated_survivors"] == 3 and all(t["hashes"] for t in recovery["targets"])
+        assert not any(k.endswith("_s") for k in rec)
+    else:
+        assert recovery["source_hashes"] == [] and all("hashes" not in t for t in recovery["targets"])
+        assert "preview_validation_s" not in rec and "live_validation_s" not in rec
+        assert rec["recovery_return_s"]+rec["recovery_step_s"] <= rec["wall_s"]
+        assert rec["wall_s"] == pytest.approx(sum(rec[k] for k in ("detection_s","decision_s",
+            "comm_abort_s","comm_init_s","state_transfer_s","recovery_step_s","unattributed_s")))
     assert recovery["committed_global_step"] == 2 and recovery["generation"] == 1
     assert recovery["killed"][0]["exitcode"] and recovery["source_release_after_all_target_acks"]
     for target in recovery["targets"]:

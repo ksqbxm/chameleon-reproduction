@@ -24,6 +24,12 @@ def write_json_atomic(path, payload, *, fsync=False) -> None:
             stream.flush()
             os.fsync(stream.fileno())
     temporary.replace(destination)
+    if fsync and hasattr(os, "O_DIRECTORY"):
+        fd = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def reserve_tcp_ports(count: int) -> tuple[int, ...]:

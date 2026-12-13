@@ -105,7 +105,7 @@ def stages(steps, recs, smoke=False, windows=None):
 def select_in_window(center,state,profile,interval,commit_ns,record):
     mark=time.monotonic_ns()
     candidates=center.evaluate_candidates(state,profile)
-    elapsed=(time.monotonic_ns()-commit_ns)/1e9
+    elapsed=(time.monotonic_ns()-commit_ns)/1e9 if commit_ns is not None else 0.
     record.update(interval_s=interval,elapsed_before_decision_s=elapsed,remaining_interval_s=interval-elapsed)
     try:
         return center.select_candidates(candidates,interval,elapsed_s=elapsed)
@@ -130,6 +130,7 @@ def measure(rt, spec, D, profile, budget, root, result):
     start=time.monotonic_ns
     steps, records, cache = [],result["recoveries"],PlanCache()
     records.clear()
+    validate = result.get("diagnostic") == "validate_state"
     physical={w.worker_id:i for i,w in enumerate(rt.state.workers)}
     pending=None
     stage=0
@@ -143,6 +144,12 @@ def measure(rt, spec, D, profile, budget, root, result):
         center=decision_center(rt,profile,budget,cache,1,spec["gbs"])
         scenarios=center.precompute_single_failures(rt.topology,profile)
         result.update(precompute_s=(start()-mark)/1e9,precomputed_single_failures=scenarios)
+        from .estimators import estimate_symmetric_time
+        estimator,_=center._planner(profile)
+        forward,backward=estimator.stage_durations(rt.topology.layouts[0])
+        result["estimated_step_time_s"]=estimate_symmetric_time(num_stages=len(forward),
+            global_micro_batches=rt.topology.global_micro_batches,dp_size=rt.topology.dp_size,
+            forward_s=max(forward),backward_s=max(backward)).step_time_s
     seq=0
     def emit(event, **data):
         nonlocal seq
@@ -160,8 +167,11 @@ def measure(rt, spec, D, profile, budget, root, result):
             previous=start()
             for iteration in range(1,spec["train_iters"]+1):
                 emit("step_start",iteration=iteration)
+                step_start=start()
                 reply=rt.train_step()
                 now=start()
+                if atomic and iteration == spec["train_iters"]:
+                    result["terminal_commit_wall_ns"]=time.time_ns()
                 consumed=sorted(s for r in reply["reports"] for s in r["consumed_samples"])
                 if len(consumed)!=spec["gbs"] or reply["global_sample_count"]!=spec["gbs"] or [s[0] for s in consumed]!=reply["sample_ids"]:
                     raise ValueError("forward samples disagree with committed progress")
@@ -190,7 +200,9 @@ def measure(rt, spec, D, profile, budget, root, result):
                         raise RuntimeError("recovery did not continue from committed high-watermark")
                     if atomic:
                         pending["commit_peak_allocated_bytes"] = row["peak_allocated_bytes"]
-                    pending.update(wall_s=(now-pending.pop("start_ns"))/1e9,rollback_steps=0,rollback_s=0.,recovery_credit_steps=1)
+                    if not validate:
+                        pending.update(wall_s=(now-pending.pop("start_ns"))/1e9,recovery_step_s=(now-step_start)/1e9,
+                                       rollback_steps=0,rollback_s=0.,recovery_credit_steps=1)
                     pending=None
                 previous=now
                 if iteration not in events:
@@ -204,22 +216,18 @@ def measure(rt, spec, D, profile, budget, root, result):
                     rec.update(no_active_target=True,wall_s=0.,net_s=0.,rollback_s=0.,rollback_steps=0,recovery_credit_steps=0,
                                active_ranks=[physical[w.worker_id] for w in rt.state.workers])
                     continue
-                rec["start_ns"]=now
                 failure=FailureEvent(tuple(w.worker_id for w,p in pairs),rt.state.generation,iteration)
                 center=decision_center(rt,profile,budget,cache,len(pairs),spec["gbs"])
-                pre=start()
-                try:
-                    preview,inspected=rt.preview_recovery_state(failure)
-                    rec["preview_peak_allocated_bytes"]=max((r["inspection_peak_allocated_bytes"] for r in inspected if "inspection_peak_allocated_bytes" in r),default=None)
-                except MissingSurvivorSourceError:
-                    preview=None
-                rec["preview_validation_s"]=(start()-pre)/1e9
+                if validate:
+                    preview,_=rt.preview_recovery_state(failure)
                 rec["precompute_in_pause"]=False
                 if sys.platform.startswith("linux"):
                     import resource
                     rec["controller_process_peak_rss_bytes"]=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss*1024
                 emit("fault_start",event_id=event["event_id"],physical_ranks=event["kill_ranks"])
-                kill_start=start()
+                kill_start=None if validate else start()
+                if not validate:
+                    rec["start_ns"]=kill_start
                 for w,p in pairs:
                     p.kill()
                 rec["kills"]=[]
@@ -228,26 +236,29 @@ def measure(rt, spec, D, profile, budget, root, result):
                     if p.is_alive() or p.exitcode in (None,0):
                         raise RuntimeError("physical target failed to exit")
                     rec["kills"].append(dict(worker=w.worker_id,node=getattr(p,"node",None),pid=p.pid,exitcode=p.exitcode))
-                rec["detection_s"]=(start()-kill_start)/1e9
+                if not validate:
+                    rec["detection_s"]=(start()-kill_start)/1e9
                 try:
-                    check=start()
                     state=rt.recovery_state(failure)
                 except MissingSurvivorSourceError as error:
-                    rec.update(aborted=True,reason=str(error),wall_s=(start()-now)/1e9,active_ranks=[],
+                    rec.update(aborted=True,reason=str(error),wall_s=None if validate else (start()-kill_start)/1e9,active_ranks=[],
                                surviving_ranks=[physical[w.worker_id] for w in rt.state.workers if w.worker_id not in failure.failed_worker_ids])
                     result["status"]="aborted"
                     rt.close(str(error))
                     break
-                rec["live_validation_s"]=(start()-check)/1e9
-                if preview is None or preview.recovery_id!=state.recovery_id:
+                if validate and preview!=state:
                     raise RuntimeError("live survivor inventory disagrees with preview")
-                decision=select_in_window(center,state,profile,D,now,rec)
+                decision=select_in_window(center,state,profile,D,kill_start,rec)
                 rec["candidates"]=[{k:r.get(k) for k in ("policy","plan_id","score","estimated_step_time_s",
                           "estimated_transition_time_s","selected","rejection_reasons")} for r in decision.derivation["candidates"]]
                 rec["candidate_cache_hits"]={r["policy"]: (r["derivation"].get("routing_cache_hit",False)
                     if r["policy"]=="rerouting" else r["derivation"].get("dynamic_search_cache",{}).get("hit",False))
                     for r in decision.derivation["candidates"]}
                 recovery=rt.recover(failure,decision)
+                if not validate:
+                    rec["recovery_return_s"]=(start()-kill_start)/1e9
+                else:
+                    rec["validated_survivors"]=len(recovery["source_hashes"])
                 rec["recovery_peak_allocated_bytes"]=max((r["peak_allocated_bytes"] for r in recovery["staged"] if "peak_allocated_bytes" in r),default=None)
                 rec["recovery_peak_reserved_bytes"]=max((r["peak_reserved_bytes"] for r in recovery["staged"] if "peak_reserved_bytes" in r),default=None)
                 rec.update(policy=decision.plan.policy,source_map=recovery["state_sources"],layout=recovery["actual_topology"],
@@ -257,6 +268,8 @@ def measure(rt, spec, D, profile, budget, root, result):
                 pending=rec
     finally:
         result["stages"]=stages(steps,records,smoke=spec["mode"]=="smoke",windows=windows)
+        if not records and result["stages"][0]["t_s"] and "estimated_step_time_s" in result:
+            result["step_relative_error"]=result["estimated_step_time_s"]/result["stages"][0]["t_s"]-1
         if records and records[-1].get("aborted"):
             result["stages"].pop()
         for i,r in enumerate(records):
@@ -297,25 +310,29 @@ def measure(rt, spec, D, profile, budget, root, result):
                 peaks = (r.get("preview_peak_allocated_bytes"), r.get("recovery_peak_allocated_bytes"),
                          r.get("commit_peak_allocated_bytes"))
                 r.update(load_s=None, recovery_peak_bytes=max((p for p in peaks if p is not None), default=None))
-            r.update(
-                detection_s=r.get("detection_s"),
-                decision_s=r.get("decision_s"),
-                comm_rebuild_s=(
-                    r["actual_group_rebuild_s"] + r["actual_training_group_install_s"]
-                    if "actual_group_rebuild_s" in r and "actual_training_group_install_s" in r
-                    else None
-                ),
-                state_transfer_s=r.get("actual_transfer_validation_s"),
-                restart_init_s=None,
-                rollback_loss_s=r.get("rollback_s"),
-                phases_disjoint=True,
-                phase_sources=dict(
-                    detection_s="kill to confirmed exit",
-                    decision_s="controller policy selection",
-                    comm_rebuild_s="group rebuild plus training group install",
-                    state_transfer_s="transfer including validation",
-                ),
-            )
+            if validate:
+                for key in tuple(r):
+                    if key.endswith("_s"):
+                        del r[key]
+                continue
+            abort=r.get("actual_comm_abort_s")
+            init=r.get("actual_comm_init_s")
+            if init is not None:
+                init+=r["actual_training_group_install_s"]
+            transfer=0. if r.get("policy")=="rerouting" else r.get("actual_transfer_validation_s")
+            r.update(detection_s=r.get("detection_s"), decision_s=r.get("decision_s"),
+                comm_abort_s=abort,comm_init_s=init,
+                comm_rebuild_s=abort+init if abort is not None and init is not None else None,
+                state_transfer_s=transfer,restart_init_s=None,rollback_loss_s=r.get("rollback_s"),
+                phases_disjoint=True,phase_sources=dict(detection_s="kill to confirmed exit",
+                    decision_s="candidate evaluation and selection",
+                    comm_abort_s="old groups destroyed on the slowest rebuilding worker",
+                    comm_init_s="same worker survivor init + controller training group install",
+                    state_transfer_s="migration and ACKs; no migration for rerouting",
+                    recovery_step_s="first resumed train_step through commit"))
+            parts=[r.get(k) for k in ("detection_s","decision_s","comm_rebuild_s","state_transfer_s","recovery_step_s")]
+            if r.get("wall_s") is not None and None not in parts:
+                r["unattributed_s"]=max(0.,r["wall_s"]-sum(parts))
         result["resource_audit"]=rt.audit
         with (logs/"steps.csv").open("w",newline="",encoding="utf-8") as stream:
             if steps:
@@ -335,7 +352,7 @@ def measure(rt, spec, D, profile, budget, root, result):
         result["status"]="ok" if spec["mode"]=="smoke" or complete else "incomplete"
 
 
-def run(config_path, run_id, cache_dir, output, launcher, after_oom=None):
+def run(config_path, run_id, cache_dir, output, launcher, after_oom=None, *, debug_validate_state=False):
     from .transfer_calibration import cross_node_calibration, run_transfer_calibration
     root=external(output)
     cfg=read(config_path)
@@ -352,6 +369,8 @@ def run(config_path, run_id, cache_dir, output, launcher, after_oom=None):
     with (root/"manifest.json").open("x",encoding="utf-8") as f:
         json.dump(dict(run_id=run_id,reference=row),f)
     result=measurement_header(spec,row,root)
+    if debug_validate_state:
+        result.update(diagnostic="validate_state",kind="diagnostic")
     attempts=[]
     phase="preflight"
     try:

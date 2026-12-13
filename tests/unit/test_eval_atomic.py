@@ -278,6 +278,10 @@ def test_terminal_commit_is_synced_before_publication(tmp_path, monkeypatch):
     synced = []
     fsync = os.fsync
     def check_sync(fd):
+        if marker.exists():
+            import stat
+            assert stat.S_ISDIR(os.fstat(fd).st_mode)
+            return fsync(fd)
         assert not marker.exists()
         assert os.fstat(fd).st_size > 0
         synced.append(read(marker.with_suffix(".tmp")))

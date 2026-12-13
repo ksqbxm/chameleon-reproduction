@@ -16,6 +16,7 @@ def test_independent_workloads(tmp_path, monkeypatch, world, samples):
     monkeypatch.setenv("SOFT_REPO",str(tmp_path/"absent"))
     monkeypatch.setenv("PYTHON",Path(sys.executable).as_posix())
     cfg=eval_config.generate(None,world,None,tmp_path)
+    assert cfg["cluster"]["controller_port"]==0
     specs=[read(row["reference_spec"]) for row in cfg["matrix"]]
     assert [s["train_iters"]*world for s in specs] == samples
     for s in specs:

@@ -2,6 +2,7 @@
 
 import argparse
 from datetime import timedelta
+import json
 import multiprocessing as mp
 from multiprocessing import AuthenticationError
 from multiprocessing.connection import Client, Connection, answer_challenge, deliver_challenge, wait
@@ -12,7 +13,7 @@ import threading
 import time
 import traceback
 
-from .process_control import child_process_leaks, terminate_processes, write_json_atomic
+from .process_control import audit_tcp_ports, child_process_leaks, terminate_processes, write_json_atomic
 
 
 AUTHKEY_FILE = "cluster.authkey"
@@ -209,7 +210,7 @@ class NodeAgent:
 
 def agent_main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="python -m chameleon.cluster")
-    parser.add_argument("--controller", required=True, help="controller address as host:port")
+    parser.add_argument("--controller", required=True, help="host:0 discovers the bound port in the run directory")
     parser.add_argument("--authkey-file")
     parser.add_argument("--artifact-dir", default="artifacts/test-results")
     parser.add_argument("--devices", type=int, help="override this node's device count")
@@ -222,6 +223,16 @@ def agent_main(argv=None) -> int:
     # The controller reads worker replies as files, so prove this node shares the directory.
     write_json_atomic(root / probe_name(socket.gethostname(), os.getpid()), {})
     deadline = time.monotonic() + arguments.timeout_s
+    if port == "0":
+        while True:
+            os.listdir(root)
+            try:
+                port = json.loads((root/"endpoint.json").read_text(encoding="utf-8"))["port"]
+                break
+            except FileNotFoundError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("controller did not publish its bound port")
+                time.sleep(.2)
     authkey_path = Path(arguments.authkey_file or root / AUTHKEY_FILE)
     while True:
         authkey = _read_authkey(authkey_path, deadline)
@@ -242,7 +253,8 @@ def agent_main(argv=None) -> int:
             except (EOFError, OSError):
                 break
             if request["command"] == "shutdown":
-                connection.send({})
+                workers = terminate_processes(list(agent.processes.values()))
+                connection.send(dict(workers=workers, leaked_pids=child_process_leaks(agent.baseline)))
                 break
             try:
                 reply, pending = agent.handle(request)
@@ -340,13 +352,13 @@ class RemoteProcess:
 class ClusterLauncher:
     """Controller side: register agents, host the rendezvous store, own the relayed pipes."""
 
-    def __init__(self, nodes: int, *, host=None, port=29500, store_port=None,
+    def __init__(self, nodes: int, *, host=None, port=0, store_port=0,
                  authkey_file=None, artifact_dir="artifacts/test-results", timeout_s=300.):
         if type(nodes) is not int or nodes < 1:
             raise ValueError("cluster nodes must be an integer >= 1")
         self.nodes, self.port = nodes, port
         self.host = controller_host(host)
-        self.store_port = port + 1 if store_port is None else store_port
+        self.store_port = store_port or 0
         self.timeout_s = timeout_s
         self.root = Path(artifact_dir)
         self.root.mkdir(parents=True, exist_ok=True)
@@ -355,9 +367,16 @@ class ClusterLauncher:
         self._socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._socket.bind((self.host, self.port))
         self._socket.listen(128)
+        self.port = self._socket.getsockname()[1]
         self.authkey_path = Path(authkey_file) if authkey_file else self.root / AUTHKEY_FILE
         self._authkey = os.urandom(32)
-        _write_authkey(self.authkey_path, self._authkey)
+        try:
+            _write_authkey(self.authkey_path, self._authkey)
+            write_json_atomic(self.root/"endpoint.json",dict(host=self.host,port=self.port),fsync=True)
+        except BaseException:
+            self._socket.close()
+            self.authkey_path.unlink(missing_ok=True)
+            raise
         self.agents, self._store = [], None
 
     def _accept(self, deadline):
@@ -419,6 +438,7 @@ class ClusterLauncher:
         if self._store is None:
             self._store = tcp_store(self.host, self.store_port, is_master=True,
                                     timeout=timedelta(seconds=self.timeout_s))
+            self.store_port = self._store.port
         return ("tcp", self.host, self.store_port, prefix)
 
     def spawn(self, arguments, world_size):
@@ -451,17 +471,36 @@ class ClusterLauncher:
                 for agent in self.agents]
 
     def close(self):
+        if self._socket.fileno() == -1:
+            return
+        nodes = []
         for agent in self.agents:
             try:
-                agent.request({"command": "shutdown"}, self.timeout_s)
-            except (OSError, EOFError, RuntimeError, TimeoutError):
-                pass
+                result = agent.request({"command": "shutdown"}, self.timeout_s)
+                nodes.append(dict(host=agent.host,pid=agent.pid,**result))
+            except (OSError, EOFError, RuntimeError, TimeoutError) as error:
+                nodes.append(dict(host=agent.host,pid=agent.pid,error=str(error)))
             agent.connection.close()
             self._probe(agent).unlink(missing_ok=True)
         self.agents.clear()
+        ports = [self.port] + ([self.store_port] if self._store is not None else [])
         self._store = None
         self._socket.close()
         self.authkey_path.unlink(missing_ok=True)
+        (self.root/"endpoint.json").unlink(missing_ok=True)
+        deadline = time.monotonic()+5
+        while True:
+            listening,reusable = audit_tcp_ports(ports,self.host)
+            if (not listening and reusable) or time.monotonic() >= deadline:
+                break
+            time.sleep(.05)
+        clean = (len(nodes)==self.nodes and not listening and reusable and
+                 all("error" not in n and not n["leaked_pids"] and
+                     all(not w["alive"] and w["exitcode"] is not None for w in n["workers"]) for n in nodes))
+        report = dict(clean=clean,host=self.host,ports=ports,port_listening=listening,
+                      port_reusable=reusable,agents=nodes)
+        write_json_atomic(self.root/"shutdown.json",report,fsync=True)
+        return report
 
 
 if __name__ == "__main__":

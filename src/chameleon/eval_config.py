@@ -148,7 +148,7 @@ def generate(manifest, world, model, output, dry=False):
             matrix.append(row)
     if not matrix or len({r["run_id"] for r in matrix})!=len(matrix):
         raise ValueError("empty or duplicate SOFT matrix")
-    result = dict(schema_version=1,world_size=world,cluster=dict(nodes=world//8,controller_port=29631,
+    result = dict(schema_version=1,world_size=world,cluster=dict(nodes=world//8,controller_port=0,
                   controller_interface="eno1",timeout_s=900), matrix=matrix, output_dir=str(out))
     if atomic:
         expected = 2 if world < 256 else sum(6 if name == "14b" else 2 for name in MODELS if not model or name == model)

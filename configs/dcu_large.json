@@ -9,7 +9,7 @@
     "nodes": 4,
     "controller_host": null,
     "controller_interface": "eno1",
-    "controller_port": 29400,
+    "controller_port": 0,
     "timeout_s": 600
   },
   "model": {

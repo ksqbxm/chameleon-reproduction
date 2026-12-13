@@ -3,6 +3,7 @@
 import argparse
 from dataclasses import asdict, is_dataclass
 import json
+import os
 from pathlib import Path
 
 from .contracts import (ClusterState, FailureEvent, ModelConfig, WorkerIdentity, _finite, _integer,
@@ -107,7 +108,7 @@ def load_config(path: str) -> dict:
     if cluster is not None:
         require_exact_fields(cluster, CLUSTER_FIELDS, "cluster")
         _integer("nodes", cluster["nodes"])
-        _integer("controller_port", cluster["controller_port"])
+        _integer("controller_port", cluster["controller_port"], 0)
         _number("cluster timeout_s", cluster["timeout_s"], positive=True)
         if not isinstance(cluster["controller_interface"], str) or not cluster["controller_interface"]:
             raise ValueError("controller_interface must be a nonempty interface name")
@@ -156,9 +157,10 @@ def _launcher(config):
         return None
     from .cluster import ClusterLauncher
 
+    control = os.environ.get("CHAMELEON_CONTROL_DIR")
     launcher = ClusterLauncher(cluster["nodes"], host=cluster["controller_host"],
-                               port=cluster["controller_port"],
-                               artifact_dir=config["artifact_dir"],
+                               port=0 if control else cluster["controller_port"],
+                               artifact_dir=control or config["artifact_dir"],
                                timeout_s=cluster["timeout_s"])
     try:
         return launcher.start()
@@ -418,7 +420,9 @@ def main(argv=None):
             finally:
                 # Agents must be told to exit, otherwise their srun tasks never return.
                 if launcher is not None:
-                    launcher.close()
+                    shutdown = launcher.close()
+            if launcher is not None and not shutdown["clean"]:
+                raise RuntimeError("incomplete cluster shutdown, see shutdown.json")
     except Exception as error:
         report = _failure_report(arguments.command, config, error)
         _write_json(output, report)

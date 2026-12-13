@@ -158,13 +158,15 @@ def main(argv):
             return 0
         cluster=cfg["cluster"]
         launcher=ClusterLauncher(cluster["nodes"],host=os.environ.get("CHAMELEON_CONTROLLER_HOST"),
-             port=cluster["controller_port"],timeout_s=cluster["timeout_s"],artifact_dir=str(out/"control"))
+             timeout_s=cluster["timeout_s"],artifact_dir=str(out/"control"))
         try:
             launcher.start()
             result=run(args.config,args.run_id,args.cache_dir,out,launcher,args.after_recovery_oom,
                        debug_validate_state=args.debug_validate_state,debug_force_rerouting=args.debug_force_rerouting)
         finally:
-            launcher.close()
+            shutdown=launcher.close()
+        if not shutdown["clean"]:
+            raise RuntimeError("incomplete cluster shutdown, see control/shutdown.json")
         print(json.dumps({"status":result["status"],"output":str(out)}))
         observed = ("ok","aborted") if cfg.get("mode") == "atomic256" else ("ok",)
         return 0 if result["status"] in observed else 1

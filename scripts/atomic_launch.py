@@ -60,6 +60,8 @@ def _controller_commit(record, config, run_id, clock_offset, ready_at, exited_at
 
 
 def supervise(directory, argv, config, run_id):
+    local = config is not None and read(config).get("local_contract")
+    shutdown = directory / "control/shutdown.json"
     pending = directory / "measurements/pending.json"
     ready = directory / "train-ready.json"
     terminal = directory / "terminal-commit.json"
@@ -107,7 +109,10 @@ def supervise(directory, argv, config, run_id):
                 source += " (post-exit terminal-commit mtime fallback)"
         published = pending.is_file()
         remaining = deadline - time.monotonic()
-        if (published and ready_at is not None and terminal_at is not None) or remaining <= 0:
+        if local and shutdown.parent.is_dir():
+            os.listdir(shutdown.parent)
+        if (published and ready_at is not None and terminal_at is not None
+                and (not local or shutdown.is_file())) or remaining <= 0:
             break
         time.sleep(min(.05, remaining))
     if published:
@@ -123,6 +128,13 @@ def supervise(directory, argv, config, run_id):
     m["lifecycle"] = dict(init_s=None if ready_at is None else ready_at-begin,
                           teardown_s=None if terminal_at is None else exited_at-terminal_at,
                           source=source)
+    if local:
+        audit = read(shutdown) if shutdown.is_file() else {}
+        m["shutdown"] = dict(audit, step_exit_code=rc)
+        if audit.get("clean") is not True:
+            m["issues"].append("missing or failed worker and port shutdown audit")
+            if m["status"] in ("ok","aborted"):
+                m["status"] = "failed"
     if m["status"] in ("ok","aborted") and (rc or ready_at is None or m["status"] == "ok" and terminal_at is None):
         m["status"] = "failed"
         m["issues"].append(f"incomplete supervisor lifecycle or node exit {rc}")

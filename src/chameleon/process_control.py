@@ -90,17 +90,18 @@ def child_process_leaks(baseline: set[int], *, owned_pids=None) -> list[int]:
     return sorted(leaked)
 
 
-def audit_tcp_ports(ports) -> tuple[bool, bool]:
+def audit_tcp_ports(ports, host="127.0.0.1") -> tuple[bool, bool]:
     listening, reusable = [], []
     for port in ports:
         with socket.socket() as probe:
             probe.settimeout(0.2)
-            listening.append(probe.connect_ex(("127.0.0.1", port)) == 0)
+            listening.append(probe.connect_ex((host, port)) == 0)
         with socket.socket() as probe:
             if os.name != "nt":
                 probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
-                probe.bind(("127.0.0.1", port))
+                probe.bind((host, port))
+                probe.listen(1)
                 reusable.append(True)
             except OSError:
                 reusable.append(False)

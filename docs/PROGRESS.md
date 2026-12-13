@@ -1,5 +1,9 @@
 # 项目进度
 
+## 2026-12-13 连续启动与退出核验
+
+头节点直接绑定动态控制端口和独立的 TCPStore 端口，节点 agent 从本次控制目录发现地址。退出时收齐 worker 回执，核验监听已关闭且端口可重新绑定，supervisor 同时检查 Slurm step 退出码。CPU 定向回归通过 74 项，含保留另一个监听中的控制器和 TCPStore 并连续启停三轮真实 agent。Slurm 和 DCU 仍待集群实测。
+
 ## 2026-12-10 Chameleon 作为 SOFT 的端到端基线
 
 在 `feat/e2e-qwen3-eval` 上基于 `7b55e10` 增加按 stage 构建的 Qwen3、BF16 权重和 FP32 AdamW 状态、真实数据缓存导出、最小可训练 PP 搜索、冻结布局、按 D 决策和连续故障测量。启动与导入方法见 [基线实验说明](E2E_BASELINE.md)。运行读取 SOFT v2 的实际 spec。tiny 继续使用原有 profile，正式 Qwen 测量使用由各 stage 实测合成的 v4 profile。

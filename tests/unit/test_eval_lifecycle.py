@@ -25,8 +25,10 @@ def launch(tmp_path, monkeypatch):
     monkeypatch.setitem(supervise.__globals__, "time", SimpleNamespace(
         monotonic=lambda: clock.now, time=lambda: epoch+clock.now, sleep=tick))
 
-    def run(rc=0, delayed_pending=False, **changes):
+    def run(rc=0, delayed_pending=False, local=False, shutdown=None, **changes):
         root = tmp_path/"out"
+        if local:
+            save(config,dict(read(config),local_contract=True))
         pending = root/"measurements/pending.json"
         record = dict(run_id="case", status="ok", issues=[], progress_highwater=2,
                       steps=[dict(iteration=1), dict(iteration=2)],
@@ -34,6 +36,8 @@ def launch(tmp_path, monkeypatch):
         record.update(changes)
         def start(argv):
             (root/"train-ready.json").touch()
+            if shutdown is not None:
+                save(root/"control/shutdown.json",shutdown)
             if delayed_pending:
                 (root/"terminal-commit.json").touch()
             else:
@@ -64,6 +68,13 @@ def test_valid_commit_time_survives_missing_terminal_marker(launch):
     assert rc == 0 and record["status"] == "ok"
     assert record["lifecycle"]["teardown_s"] == pytest.approx(.25)
     assert "terminal_commit_wall_ns" in record["lifecycle"]["source"]
+
+
+@pytest.mark.parametrize("audit", [None, {"clean":False}, {"clean":True}])
+def test_local_success_requires_worker_and_port_cleanup(launch, audit):
+    rc, record=launch(local=True,shutdown=audit)
+    assert record["shutdown"]["step_exit_code"]==0
+    assert (rc==0 and record["status"]=="ok") == bool(audit and audit["clean"])
 
 
 @pytest.mark.parametrize("changes", [

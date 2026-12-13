@@ -23,6 +23,44 @@ ARTIFACT_DIR = "artifacts/test-results"
 STAGES = (("embedding", "blocks.0"), ("blocks.1", "final_norm", "lm_head"))
 
 
+def test_back_to_back_dynamic_launches_with_live_agents(tmp_path):
+    import json
+    import socket
+    import chameleon
+    from chameleon.process_control import audit_tcp_ports
+
+    env=dict(os.environ,PYTHONPATH=str(Path(chameleon.__file__).resolve().parents[1]))
+    # Keep another controller and rendezvous alive throughout all three launches.
+    other=ClusterLauncher(1,host="127.0.0.1",artifact_dir=tmp_path/"busy")
+    try:
+        busy={other.port,other.store_spec("other")[2]}
+        for i in range(3):
+            root=tmp_path/str(i)
+            agent=subprocess.Popen([sys.executable,"-m","chameleon.cluster","--controller","127.0.0.1:0",
+                "--artifact-dir",str(root),"--timeout-s","20","--devices","1"],env=env)
+            try:
+                launcher=ClusterLauncher(1,host="127.0.0.1",artifact_dir=root,timeout_s=20)
+                try:
+                    assert launcher._socket.getsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR)
+                    launcher.start()
+                    ports={launcher.port,launcher.store_spec("first")[2]}
+                    assert len(ports)==2 and 0 not in ports and not ports & busy
+                    assert launcher.store_spec("next")[2]==launcher.store_port
+                finally:
+                    launcher.close()
+                assert agent.wait(timeout=20)==0
+                audit=json.loads((root/"shutdown.json").read_text())
+                assert audit["clean"] and len(audit["agents"])==1
+                assert not (root/"cluster.authkey").exists()
+                assert audit_tcp_ports(ports)==(False,True)
+            finally:
+                if agent.poll() is None:
+                    agent.kill()
+                    agent.wait(timeout=10)
+    finally:
+        other.close()
+
+
 def _config():
     return ModelConfig(vocab_size=7, hidden_size=4, num_layers=2, num_heads=1,
                        sequence_length=3, global_batch_size=11, micro_batch_size=2)
@@ -54,7 +92,8 @@ def cluster():
         yield launcher
     finally:
         if launcher is not None:
-            launcher.close()
+            report=launcher.close()
+            assert report["clean"] and not report["port_listening"] and report["port_reusable"]
         for agent in agents:
             try:
                 assert agent.wait(timeout=30) == 0

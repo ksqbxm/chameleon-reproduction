@@ -43,7 +43,7 @@ s=json.load(open(r["reference_spec"]))
 if hashlib.sha256(json.dumps(s,sort_keys=True).encode()).hexdigest()!=r["reference_hash"]:
     raise ValueError("changed SOFT reference spec")
 print(c["cluster"]["nodes"])
-print(c["cluster"]["controller_port"])
+print(0)  # Discover the live controller port in this run's control directory.
 print(c["cluster"]["timeout_s"])
 print(s["mode"])
 print(r["reference_spec"])
@@ -161,8 +161,12 @@ else
        if ((CHAMELEON_NODE_INDEX)); then exec "${agent[@]}" >"$out/attempts/0/nodes/$CHAMELEON_NODE_INDEX.log" 2>&1; fi
        "${agent[@]}" >"$out/attempts/0/nodes/0.log" 2>&1 & agent_pid=$!
        trap '\''kill "$agent_pid" 2>/dev/null || true'\'' EXIT
-       python -m chameleon eval --config "$cfg" "$@" >"$out/attempts/0/controller.log" 2>&1
+       rc=0
+       python -m chameleon eval --config "$cfg" "$@" >"$out/attempts/0/controller.log" 2>&1 || rc=$?
+       if ((rc)) && [[ ! -f "$out/control/shutdown.json" ]]; then exit "$rc"; fi
        wait "$agent_pid"
+       trap - EXIT
+       exit "$rc"
      ' bash "$out" "$ip:$port" "$timeout" "$config" "$cache" "${extra[@]}")
     if [[ $mode == atomic256 ]]; then
         cmd=("${PYTHON:-python3}" "$repo/scripts/atomic_launch.py" supervise "$out" "$config" "$run_id" "${cmd[@]}")

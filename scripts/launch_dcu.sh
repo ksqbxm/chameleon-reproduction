@@ -53,7 +53,7 @@ done
 [ -f "$CONFIG" ] || { echo "launch_dcu.sh: no such config $CONFIG" >&2; exit 2; }
 
 PYTHON="${PYTHON:-python3}"
-read -r PORT IFACE ARTIFACT_DIR TIMEOUT CONFIG_NODES <<EOC
+read -r IFACE ARTIFACT_DIR TIMEOUT CONFIG_NODES <<EOC
 $("$PYTHON" - "$CONFIG" <<'PY'
 import json
 import sys
@@ -62,14 +62,14 @@ config = json.load(open(sys.argv[1], encoding="utf-8"))
 cluster = config.get("cluster")
 if cluster is None:
     raise SystemExit(f"{sys.argv[1]} has no cluster section; it is a single-node configuration")
-print(cluster["controller_port"], cluster["controller_interface"], config["artifact_dir"],
+print(cluster["controller_interface"], config["artifact_dir"],
       cluster["timeout_s"], cluster["nodes"])
 PY
 )
 EOC
 
 # A failed read leaves these empty; set -e cannot see inside the here-document.
-[ -n "${PORT:-}" ] && [ -n "${CONFIG_NODES:-}" ] || {
+[ -n "${IFACE:-}" ] && [ -n "${CONFIG_NODES:-}" ] || {
     echo "launch_dcu.sh: could not read the cluster section of $CONFIG" >&2; exit 2; }
 
 [ "$NODES" = "$CONFIG_NODES" ] || {
@@ -90,7 +90,9 @@ if [ -z "$HEAD_IP" ]; then
         ip -4 -o addr show "$IFACE" < /dev/null | awk 'NR==1{split($4,a,"/");print a[1]}')"
 fi
 [ -n "$HEAD_IP" ] || { echo "launch_dcu.sh: could not resolve $IFACE on $NODE0" >&2; exit 1; }
-echo "launch_dcu.sh: controller $HEAD_IP:$PORT on $NODE0, $NODES agents on $NODELIST" >&2
+mkdir -p "$ARTIFACT_DIR"
+CONTROL_DIR=$(mktemp -d "$ARTIFACT_DIR/control-XXXXXXXX")
+echo "launch_dcu.sh: controller on $NODE0, $NODES agents on $NODELIST, endpoint in $CONTROL_DIR" >&2
 
 # memlock=-1 and --privileged are required for RDMA registration and /dev/kfd access.
 # --init: python as PID 1 would ignore SIGTERM and never reap orphans, so containers outlive srun.
@@ -113,6 +115,7 @@ ENV_OPTS=(
     -e HSA_FORCE_FINE_GRAIN_PCIE=1
     -e CHAMELEON_SKIP_CONTAINER_CHECK=1
     -e CHAMELEON_CONTROLLER_HOST="$HEAD_IP"
+    -e CHAMELEON_CONTROL_DIR="$CONTROL_DIR"
     -e PYTHONPATH="$PWD/src")
 
 # The only background jobs in this shell are its own two Slurm steps. Install
@@ -127,8 +130,8 @@ trap 'exit 143' TERM
 
 srun "${SRUN_OPTS[@]}" --kill-on-bad-exit=1 -N "$NODES" --ntasks-per-node=1 -w "$NODELIST" \
     bash "$wrapper" "${DOCKER_OPTS[@]}" "${ENV_OPTS[@]}" "$IMAGE" \
-    python -m chameleon.cluster --controller "$HEAD_IP:$PORT" \
-        --artifact-dir "$ARTIFACT_DIR" --timeout-s "$TIMEOUT" < /dev/null &
+    python -m chameleon.cluster --controller "$HEAD_IP:0" \
+        --artifact-dir "$CONTROL_DIR" --timeout-s "$TIMEOUT" < /dev/null &
 agents=$!
 
 srun "${SRUN_OPTS[@]}" -N1 -n1 -w "$NODE0" \

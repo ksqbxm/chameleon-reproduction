@@ -91,7 +91,7 @@ def main(argv):
     parser=argparse.ArgumentParser(prog="chameleon")
     commands=parser.add_subparsers(dest="command",required=True)
     conf=commands.add_parser("eval-config")
-    conf.add_argument("--manifest",required=True)
+    conf.add_argument("--manifest",help="omit to use the local 32/64-device 8B contract")
     conf.add_argument("--world-size",type=int,choices=WORLD_SIZES,help="defaults to the SOFT manifest size")
     conf.add_argument("--model",choices=("8b","14b","32b"))
     conf.add_argument("--pp-policy",choices=("min-feasible",),default="min-feasible")

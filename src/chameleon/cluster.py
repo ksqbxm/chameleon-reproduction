@@ -48,18 +48,38 @@ def tcp_store(host, port, *, is_master, timeout):
 
 
 def _write_authkey(path: Path, key: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
-    temporary.write_text(key.hex(), encoding="ascii")
+    with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="ascii") as handle:
+        handle.write(key.hex())
+        handle.flush()
+        os.fsync(handle.fileno())
     os.chmod(temporary, 0o600)
     temporary.replace(path)
+    try:
+        dfd = os.open(str(path.parent), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
 
 
 def _read_authkey(path: Path, deadline: float) -> bytes:
-    while not path.exists():
+    while True:
+        try:
+            if path.parent.exists():
+                os.listdir(path.parent)
+            if path.exists():
+                data = path.read_text(encoding="ascii").strip()
+                if data:
+                    return bytes.fromhex(data)
+        except OSError:
+            pass
         if time.monotonic() >= deadline:
             raise TimeoutError(f"cluster authkey {path} never appeared")
         time.sleep(0.2)
-    return bytes.fromhex(path.read_text(encoding="ascii").strip())
 
 
 def _connect(host, port, authkey, deadline):
@@ -367,6 +387,10 @@ class ClusterLauncher:
             if sorted(int(a.node_index) for a in self.agents) != list(range(self.nodes)):
                 raise ValueError("agent node indices differ from Slurm placement")
             self.agents.sort(key=lambda a:int(a.node_index))
+        try:
+            list(self.root.iterdir())
+        except OSError:
+            pass
         missing = [agent.host for agent in self.agents if not self._probe(agent).exists()]
         if missing:
             raise RuntimeError(f"working directory {self.root} is not shared with {missing}; "

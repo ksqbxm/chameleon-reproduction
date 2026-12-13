@@ -1,0 +1,10 @@
+{
+  "_source": "SOFT fa70f2121fca946d99a55fdbb85ef320b0060de8 experiments/e2e_eval/config.py",
+  "schema_version": 4,
+  "mode": "atomic256",
+  "world_size": 32,
+  "runs": [
+    "no_fault.json",
+    "single_gpu.json"
+  ]
+}

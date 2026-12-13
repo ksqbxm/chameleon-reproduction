@@ -10,7 +10,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/"src"))
 from chameleon.contracts import stable_hash
-from chameleon.eval_config import ATOMIC, workload_contract
+from chameleon.eval_config import ATOMIC, check_local, workload_contract
 from chameleon.eval_io import external, file_hash, read, save
 from chameleon.eval_record import WORLD_SIZES, applicable_intervals, projection_record
 
@@ -53,6 +53,10 @@ def main():
     p.add_argument("--nodelist")
     args = p.parse_args()
     cfg = read(args.config)
+    local = cfg.get("local_contract")
+    check_local(cfg)
+    if local and (args.action == "export" or args.soft_root):
+        p.error("local 8B runs only read an existing shared cache")
     atomic = cfg.get("mode") == ATOMIC
     world = cfg.get("world_size")
     if args.world_size is not None and args.world_size != world:
@@ -94,7 +98,7 @@ def main():
         contract = workload_contract(spec)
         group = stable_hash([contract,spec["mode"]])
         cache = caches/f"{world}g"/spec["model_name"] if atomic else caches/stable_hash([contract,spec["train_iters"]])
-        if cache not in exported and (args.action == "export" or atomic and args.action == "dry-run"):
+        if not local and cache not in exported and (args.action == "export" or atomic and args.action == "dry-run"):
             launch = command("launch_eval.sh", "export", row, cache, root/"export-preflight"/cache.name)
             if local_export:
                 launch = [sys.executable, "-m", "chameleon", "eval-export-contract", "--spec", row["reference_spec"],
@@ -134,7 +138,7 @@ def main():
                                               applicable_intervals_s=applicable_intervals(spec, row["D"]),
                                               train_iters=spec["train_iters"],
                                               faults=spec["faults"], windows=spec["contract"]["steady_window"],
-                                              tp=1, pp_policy="min-feasible", gbs=spec["gbs"],
+                                              tp=1, pp_policy="initial-8" if local else "min-feasible", gbs=spec["gbs"],
                                               recompute=spec["contract"]["recompute"])), flush=True)
                         subprocess.run(launch, check=True)
                     else:
@@ -149,7 +153,7 @@ def main():
                 if str(measured) not in evidence["attempts"]:
                     evidence["attempts"].append(str(measured))
                     save(manifest,evidence)
-                if result["status"]=="oom" and result["error_evidence"]["stage"]=="recovery":
+                if not local and result["status"]=="oom" and result["error_evidence"]["stage"]=="recovery":
                     after, cohort = measured, cohort+1
                     upgrade = True
                     break

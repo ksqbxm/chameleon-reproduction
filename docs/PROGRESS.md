@@ -1302,3 +1302,30 @@ python -m pytest -q tests/unit --device cpu
 本地 `python -B -m pytest -p no:cacheprovider -q tests/unit --device cpu` 通过 948 项。独立 CLI dry-run 在 32、64、128 卡分别展开 1 条缓存导出和 2 条训练命令，在 256 卡展开 3 条缓存导出和 10 条训练命令。测试使用合成观测，设备分配与节点状态由夹具提供。7 个 Python 文件经内存 AST 解析，启动脚本通过 Git Bash 语法校验。
 
 256 卡回归使用 SOFT `ffae5aa` 的独立本地快照。三个新规模使用预期合同夹具。四规模冻结合同的真实导入、simulate、report 及 24 个单故障结果点待 SOFT 提供冻结提交后验证。
+
+## 2026-12-13 · Recovery V2
+
+### P1 独立合同与集群启动
+
+原分支 `exp/eval-256-atomic` 已逐提交检查风险文件、私钥和凭据特征。未触碰 configs/ 预设，涉及评测配置生成和合同逻辑的改动如下。已原样推送并从 GitHub 核对完整 SHA `b20faca39825248e0b685a1453d8edc67d6d6c51`。两个本地 bundle 不参与版本控制。
+
+| 提交 | 用途 |
+|---|---|
+| 221237d | atomic256、本地合同及共享缓存校验 |
+| 89e6637 | 四种规模和固定策略间隔 D=1800 |
+| 894e4ea | 兼容参考 MTBF 区间 |
+| 4b8659a | 向选节点步骤传递显式 Slurm 分配 |
+| 620d595 | 退出后等待延迟可见的终止标记 |
+| b20faca | 第 2 次更新提交后即可恢复 |
+
+从 SOFT `fa70f2121fca946d99a55fdbb85ef320b0060de8` Git 对象提取[三项规格与核对表](../contracts/8b/README.md)。仅收到统一变更通知时手动同步并登记。省略 eval-config 的 --manifest 使用本地合同，显式传入旧外部清单保留历史工作流。新矩阵只读已有共享缓存。初始化固定 PP8，故障恢复可改变 PP。
+
+T6 诊断包 SHA-256 为 `3c74e8585231eea479d62600caded25a7087a232d236de360fdbe4123cff5354`。从其中 chameleon-diag.diff 移植密钥文件及目录同步、原子发布、刷新目录后读取密钥与探测文件。按 check_idle.py 当次结果选节点，不沿用历史黑名单。
+
+| 其他系统（仅检查提交对象） | 等价处理 |
+|---|---|
+| ResiHP 46df6ef，复核 dedb788 | head_ip 临时文件改名后同步文件和目录，读取前刷新目录并有界重试 |
+| SOFT 7e6c030 | 通过启动参数传地址，无共享 authkey。终止标记写入 fsync，读取有 listdir 和退出后时间戳回退 |
+| Megatron ckpt 42ed08b | 与 SOFT 共用启动代码，控制地址走参数，终止及延迟故障标记读取有目录刷新。与 SOFT 属于同一仓库的不同工作树 |
+
+只读核查不代表其他系统所有共享文件均有一致性保证。未改动其他仓库。

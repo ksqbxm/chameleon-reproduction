@@ -13,9 +13,9 @@ from pathlib import Path
 
 from .contracts import ClusterState, FailureEvent, WorkerIdentity, stable_hash
 from .decision_center import DecisionCenter, NoUsablePolicyError
-from .eval_config import (ATOMIC, candidates, check_reference_evidence, intervals,
+from .eval_config import (ATOMIC, candidates, check_local, check_reference_evidence, intervals,
                           layout_costs, layout_group, validate_spec, workload_contract)
-from .eval_data import KEYS, arrays, effective_count, external, read, save
+from .eval_data import KEYS, arrays, check_shared_inputs, effective_count, external, read, save
 from .eval_profile import compose
 from .eval_record import measurement_header, survivor_policy
 from .plan_cache import PlanCache
@@ -33,6 +33,8 @@ def load_workload(spec, directory):
     horizon = spec["contract"].get("dataset_iters", spec["train_iters"])
     if workload_contract(spec) != expected or contract["seq"]!=2048 or contract["count"] < spec["gbs"]*horizon:
         raise ValueError("cache workload or coverage mismatch")
+    if "_source" in spec:
+        check_shared_inputs(directory, spec, contract)
     cache=arrays(str(directory))
     evidence=contract["evidence_identity"]
     if not all(any(n.endswith(suffix) for n in evidence["input_sha256"]) for suffix in (".bin",".idx")) or not ({"tokenizer.json","vocab.json"} & evidence["input_sha256"].keys()):
@@ -54,6 +56,8 @@ def load_workload(spec, directory):
                   init_method_std=.02,hidden_dropout=.1,attention_dropout=.1)
     for key in ("main_params_dtype","main_grads_dtype","exp_avg_dtype","exp_avg_sq_dtype"):
         required[key]="torch.float32"
+    if "_source" in spec:
+        required.update(padded_vocab_size=152064,layernorm_epsilon=1e-5,eod_mask_loss=False)
     for key,v in required.items():
         if f.get(key)!=str(v):
             raise ValueError(f"unsupported reference {key}: {f.get(key)} vs {v}")
@@ -326,6 +330,7 @@ def run(config_path, run_id, cache_dir, output, launcher, after_oom=None):
     from .transfer_calibration import run_transfer_calibration
     root=external(output)
     cfg=read(config_path)
+    check_local(cfg)
     row=next((r for r in cfg["matrix"] if r["run_id"]==run_id),None)
     if not row:
         raise ValueError("unknown run ID")
@@ -365,7 +370,8 @@ def run(config_path, run_id, cache_dir, output, launcher, after_oom=None):
         costs=layout_costs(c)
         result.update(evidence_identity=evidence,environment=probes,param_count=sum(r["params"] for r in costs),
                       model=asdict(c),memory_components=costs)
-        check_reference_evidence(spec,evidence)
+        if not cfg.get("local_contract"):
+            check_reference_evidence(spec,evidence)
         budget=min(d["free"] for p in probes for d in p["devices"])
         phase="calibration"
         calibration_start=time.monotonic()
@@ -376,6 +382,8 @@ def run(config_path, run_id, cache_dir, output, launcher, after_oom=None):
         result["layout_group"] = group
         minimum=1
         if after_oom:
+            if cfg.get("local_contract"):
+                raise ValueError("local runs require the original PP8 initial topology")
             old=read(after_oom)
             if (old["status"]!="oom" or old["error_evidence"]["stage"]!="recovery" or
                 old.get("layout_group")!=group or
@@ -393,6 +401,8 @@ def run(config_path, run_id, cache_dir, output, launcher, after_oom=None):
         phase="capacity"
         capacity_start=time.monotonic()
         for choice in candidates(costs,c.global_batch_size,spec["world_size"],budget,group):
+            if cfg.get("local_contract") and choice["pp"] != 8:
+                continue
             if frozen and choice["pp"]!=frozen["pp"]:
                 continue
             attempts.append(choice)

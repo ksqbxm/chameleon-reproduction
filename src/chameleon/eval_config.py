@@ -9,6 +9,27 @@ from .eval_record import POLICY_INTERVAL_S, WORLD_SIZES, applicable_intervals
 from .eval_record import REFERENCE_INTERVALS as INTERVALS
 
 ATOMIC = "atomic256"
+LOCAL = Path(__file__).resolve().parents[2] / "contracts/8b"
+CASES = {32: ("no_fault", "single_gpu"), 64: ("single_gpu",)}
+
+
+def local_digest():
+    return stable_hash({str(p.relative_to(LOCAL).as_posix()): read(p) for p in LOCAL.rglob("*.json")})
+
+
+def check_local(cfg):
+    if cfg.get("local_contract"):
+        manifest = LOCAL / f"{cfg['world_size']}g/manifest.json"
+        if (Path(cfg["reference_manifest"]) != manifest or file_hash(manifest) != cfg["manifest_sha256"]
+                or local_digest() != cfg["contract_source_sha256"]):
+            raise ValueError("changed local 8B contract")
+        for row in cfg["matrix"]:
+            spec = read(row["reference_spec"])
+            if spec.get("_source") is None or spec["world_size"] != cfg["world_size"]:
+                raise ValueError("expected pinned local 8B spec")
+            validate_spec(spec)
+            if stable_hash(spec) != row["reference_hash"] or row["D"] != POLICY_INTERVAL_S:
+                raise ValueError("changed local workload or policy interval")
 
 
 def reference_config():
@@ -22,6 +43,13 @@ IMAGE = "42.228.13.241:5000/jenkins/model_test_env/megatron:0.19.2-ubuntu22.04-d
 
 def validate_spec(s, *, soft_root=None):
     c, m, name, w = s["contract"], s["model"], s["model_name"], s["world_size"]
+    if "_source" in s:
+        if (w not in CASES or s["case_id"] not in CASES[w] or s["mode"] != ATOMIC or name != "8b"
+                or s != read(LOCAL / f"{w}g" / (s["case_id"] + ".json"))
+                or s["config_id"] != stable_hash({k:v for k,v in s.items() if k != "config_id"})
+                or s["workload_id"] != stable_hash(c) or s["env"].get("TORCH_COMPILE_DISABLE") != "1"):
+            raise ValueError("invalid local 8B workload identity")
+        return
     if s["mode"] == ATOMIC:
         # Use the versioned producer's validation, including the seeded physical trace.
         source = reference_config() if soft_root is None else Path(soft_root)/"experiments/e2e_eval/config.py"
@@ -86,7 +114,13 @@ def intervals(s):
 
 def generate(manifest, world, model, output, dry=False):
     out, matrix = external(output), []
+    if manifest is None:
+        if world not in CASES:
+            raise ValueError("local 8B evaluation requires --world-size 32 or 64")
+        manifest = LOCAL / f"{world}g/manifest.json"
+    manifest = Path(manifest).resolve()
     reference=read(manifest)
+    local = manifest.is_relative_to(LOCAL)
     atomic = reference.get("mode") == ATOMIC
     if world is None:
         world = reference["world_size"]
@@ -94,6 +128,8 @@ def generate(manifest, world, model, output, dry=False):
             or reference["schema_version"] != (4 if atomic else 3) or reference["world_size"]!=world):
         raise ValueError("reference manifest schema or world size mismatch")
     for path in reference["runs"]:
+        if local:
+            path = manifest.parent / path
         s=read(path)
         if s["world_size"]!=world:
             raise ValueError(f"reference world size differs from manifest: {path}")
@@ -116,11 +152,15 @@ def generate(manifest, world, model, output, dry=False):
                   controller_interface="eno1",timeout_s=900), matrix=matrix, output_dir=str(out))
     if atomic:
         expected = 2 if world < 256 else sum(6 if name == "14b" else 2 for name in MODELS if not model or name == model)
+        if local:
+            expected = len(CASES[world])
+            result["local_contract"] = True
         if len(matrix) != expected:
             raise ValueError("incomplete atomic256 reference matrix")
         matrix.sort(key=lambda r: "14b-single_gpu-" not in r["run_id"])
         result.update(mode=ATOMIC, reference_manifest=str(Path(manifest).resolve()),
-                      manifest_sha256=file_hash(manifest), contract_source_sha256=file_hash(reference_config()))
+                      manifest_sha256=file_hash(manifest), contract_source_sha256=local_digest() if local else file_hash(reference_config()))
+        check_local(result)
     if not dry:
         if (out/"config.json").exists():
             raise FileExistsError(out/"config.json")

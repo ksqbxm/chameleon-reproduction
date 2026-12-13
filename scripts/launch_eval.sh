@@ -29,12 +29,12 @@ done
     echo "eval requires a config, run-id, absolute cache-dir and output-dir" >&2; exit 2; }
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
 soft=${SOFT_REPO:-$repo/../SOFT}
-export SOFT_REPO="$soft" PYTHONDONTWRITEBYTECODE=1
+export PYTHONDONTWRITEBYTECODE=1
 config=$(realpath "$config")
 [[ $out == /* || $out == [A-Za-z]:/* ]] && [[ $cache == /* || $cache == [A-Za-z]:/* ]] || exit 2
 out=$(realpath -m "$out")
 [[ "$out/" != "$repo/"* && ! -e "$out/manifest.json" ]] || { echo "invalid or used run directory" >&2; exit 2; }
-settings_text=$("${PYTHON:-python3}" - "$config" "$run_id" <<'PY'
+settings_text=$("${PYTHON:-python3}" - "$config" "$run_id" "$repo/src" "$soft" <<'PY'
 import hashlib,json,sys,os,pathlib
 sys.stdout.reconfigure(newline="\n")
 c=json.load(open(sys.argv[1]))
@@ -47,11 +47,16 @@ print(c["cluster"]["controller_port"])
 print(c["cluster"]["timeout_s"])
 print(s["mode"])
 print(r["reference_spec"])
-if s["mode"] == "atomic256":
+print(int(c.get("local_contract",False)))
+if c.get("local_contract"):
+    sys.path.insert(0,sys.argv[3])
+    from chameleon.eval_config import check_local
+    check_local(c)
+elif s["mode"] == "atomic256":
     if c["world_size"] != s["world_size"] or c["cluster"]["nodes"] * 8 != c["world_size"]:
         raise ValueError("world size differs between the spec and launch configuration")
     for path, key in ((c["reference_manifest"], "manifest_sha256"),
-            (pathlib.Path(os.environ["SOFT_REPO"])/"experiments/e2e_eval/config.py", "contract_source_sha256")):
+            (pathlib.Path(sys.argv[4])/"experiments/e2e_eval/config.py", "contract_source_sha256")):
         if hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest() != c[key]:
             raise SystemExit("changed pinned SOFT reference")
 for k,v in s["env"].items():
@@ -61,10 +66,23 @@ PY
 readarray -t settings <<< "$settings_text"
 [[ ${settings[0]} == "$nodes" && ${#settings[@]} -gt 5 ]]
 port=${settings[1]} timeout=${settings[2]}
-mode=${settings[3]} spec=${settings[4]}
+mode=${settings[3]} spec=${settings[4]} local_contract=${settings[5]}
+if ((local_contract)); then
+    [[ $action != export ]] || exit 2
+    mounts=(-v "$cache:$cache:ro")
+    if ((!dry)); then
+        for file in cache.json samples.json effective.json tokens.npy labels.npy loss_mask.npy position_ids.npy sample_ids.npy; do
+            [[ -r $cache/$file ]] || { echo "missing shared cache file $cache/$file" >&2; exit 2; }
+        done
+    fi
+else
+    export SOFT_REPO="$soft"
+    mounts=(-v "$soft:$soft:ro" -e "SOFT_REPO=$soft")
+fi
 if [[ $mode == atomic256 ]]; then
     [[ $image == 42.228.13.241:5000/jenkins/model_test_env/megatron:0.19.2-ubuntu22.04-dtk2610-py3.12-sf_b075-20261204-1146 ]] || exit 2
     probe=("${PYTHON:-python3}" "$repo/scripts/atomic_launch.py" select "$out" "$nodes")
+    if ((local_contract)); then probe+=(--local); fi
     if [[ -n $job ]]; then probe+=(--jobid "$job"); fi
     if [[ -n $hosts ]]; then probe+=(--nodelist "$hosts"); fi
     if ((dry)); then
@@ -97,11 +115,11 @@ else
 fi
 if ((dry)); then ip=${ip:-'<node0-eno1>'}; fi
 if [[ -z $ip && $action != export ]]; then
-    ip=$(srun --jobid="$job" --overlap -w "$node0" -N1 -n1 ip -4 -o addr show eno1 | awk 'NR==1{split($4,a,"/");print a[1]}')
+    ip=$(srun --jobid="$job" --overlap -w "$node0" -N1 -n1 ip -4 -o addr show eno1 < /dev/null | awk 'NR==1{split($4,a,"/");print a[1]}')
     [[ -n $ip ]]
 fi
 envs=()
-for setting in "${settings[@]:5}"; do envs+=(-e "$setting"); done
+for setting in "${settings[@]:6}"; do envs+=(-e "$setting"); done
 if [[ $action == export ]]; then hosts=$node0; nodes=1; fi
 cmd=(srun --jobid="$job" --overlap --kill-on-bad-exit=1 -w "$hosts" -N "$nodes" --ntasks-per-node=1
      bash -ec '
@@ -119,7 +137,7 @@ cmd=(srun --jobid="$job" --overlap --kill-on-bad-exit=1 -w "$hosts" -N "$nodes" 
      --ulimit memlock=-1:-1 --device=/dev/kfd --device=/dev/mkfd --device=/dev/dri --group-add video --group-add render
      -v /opt/hyhal:/opt/hyhal:ro -v /public/home/qianyj1:/public/home/qianyj1 -v "$repo:$repo:ro" -w "$repo"
      -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONPATH="$repo/src" -e CHAMELEON_SKIP_CONTAINER_CHECK=1 -e "CHAMELEON_CONTROLLER_HOST=$ip"
-     -v "$soft:$soft:ro" -e "SOFT_REPO=$soft" -e "CHAMELEON_EVAL_MODE=$mode"
+     "${mounts[@]}" -e "CHAMELEON_EVAL_MODE=$mode"
      -e TRITON_CACHE_DIR=/tmp/chameleon/triton -e TORCHINDUCTOR_CACHE_DIR=/tmp/chameleon/inductor
      -e "CHAMELEON_IMAGE=$image" "${envs[@]}" "$image")
 if [[ $mode == atomic256 ]]; then
@@ -150,4 +168,4 @@ else
         cmd=("${PYTHON:-python3}" "$repo/scripts/atomic_launch.py" supervise "$out" "$config" "$run_id" "${cmd[@]}")
     fi
 fi
-if ((dry)); then printf '%q ' "${cmd[@]}"; printf '\n'; else exec "${cmd[@]}"; fi
+if ((dry)); then printf '%q ' "${cmd[@]}"; printf '\n'; else exec "${cmd[@]}" < /dev/null; fi

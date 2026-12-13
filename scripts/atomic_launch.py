@@ -13,9 +13,12 @@ from chameleon.eval_io import read, save
 from chameleon.eval_record import measurement_header
 
 
-def select(directory, count, dry, job=None, hosts=None):
-    sys.path.insert(0, str(reference_config().parent))
-    from preflight import idle_command, select_idle
+def select(directory, count, dry, job=None, hosts=None, local=False):
+    if local:
+        from chameleon.eval_preflight import idle_command, select_idle
+    else:
+        sys.path.insert(0, str(reference_config().parent))
+        from preflight import idle_command, select_idle
     if dry:
         print(json.dumps(["squeue", "-h", "-u", "<user>", "-t", "RUNNING", "-o", "%i %D %N"]))
         count_hint = "<nodelist-size>" if hosts else "<allocation-size>"
@@ -112,8 +115,9 @@ if __name__ == "__main__":
         parser.add_argument("--jobid")
         parser.add_argument("--nodelist")
         parser.add_argument("--dry-run", action="store_true")
+        parser.add_argument("--local", action="store_true")
         options = parser.parse_args(args)
-        select(Path(directory), options.count, options.dry_run, options.jobid, options.nodelist)
+        select(Path(directory), options.count, options.dry_run, options.jobid, options.nodelist, options.local)
     elif command == "supervise":
         config, run_id, *argv = args
         sys.exit(supervise(Path(directory), argv, config, run_id))

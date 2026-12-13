@@ -34,6 +34,40 @@ def verify_cache(root):
     return hashlib.sha256(manifest).hexdigest()
 
 
+def check_shared_inputs(root, spec, cache):
+    """Check the exported options against SOFT fa70f212, independent of its checkout."""
+    samples, options = read(root/"samples.json"), read(root/"effective.json")
+    c = spec["contract"]
+    count = c["dataset_iters"] * c["gbs"]
+    files = cache["files"]
+    if (cache["count"] != count or cache["per_token"] or cache.get("loss_scale") not in (None,1.)
+            or samples["input_sha256"] != cache["evidence_identity"]["input_sha256"]
+            or any(samples[k] != c[k] for k in ("seq_length","seed","split")) or samples["eod_mask_loss"]
+            or options["sample_arrays_sha256"] != files):
+        raise ValueError("shared sample metadata differs from 8B contract")
+    for key in (*KEYS, "sample_ids"):
+        if samples["arrays"][key] != dict(file=key+".npy",sha256=files[key]):
+            raise ValueError(f"inconsistent shared array metadata: {key}")
+    ids = np.load(root/"sample_ids.npy", mmap_mode="r", allow_pickle=False)
+    if not np.array_equal(ids, np.arange(count)) or any(
+            v.shape != (count,c["seq_length"]) for v in arrays(str(root)).values()):
+        raise ValueError("invalid shared sample order or array shape")
+    expected = dict(adam_beta1=.9, adam_beta2=.999, adam_eps=1e-8, weight_decay=.01, lr=1e-5,
+                    min_lr=1e-6, lr_decay_style="cosine", lr_warmup_iters=0, lr_decay_iters=18,
+                    clip_grad=1., init_method_std=.02, reset_position_ids=False, reset_attention_mask=False,
+                    eod_mask_loss=False, calculate_per_token_loss=False, decoupled_weight_decay=True,
+                    apply_wd_to_qk_layernorm=False, scaled_init=True, main_params_dtype="fp32",
+                    main_grads_dtype="fp32", exp_avg_dtype="fp32", exp_avg_sq_dtype="fp32")
+    for k,v in expected.items():
+        if options.get(k) != v:
+            raise ValueError(f"unsupported shared training option {k}")
+    for k,v in dict(optimizer="adam", use_distributed_optimizer=False,
+                    **{k:expected[k] for k in ("lr","min_lr","lr_decay_style","lr_warmup_iters",
+                        "adam_beta1","adam_beta2","adam_eps","weight_decay","clip_grad")}).items():
+        if cache["optimizer"].get(k) != v:
+            raise ValueError(f"unsupported cached optimizer option {k}")
+
+
 def write_cache(dataset, count, seq, root):
     root.mkdir(parents=True, exist_ok=True)
     anchors, arrays = {}, {}

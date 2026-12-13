@@ -87,7 +87,7 @@ NODE0="$(scontrol show hostnames "$NODELIST" | awk 'NR==1{print}')"
 if [ -z "$HEAD_IP" ]; then
     # The login node's own address is never reachable as the controller.
     HEAD_IP="$(srun "${SRUN_OPTS[@]}" -N1 -n1 -w "$NODE0" \
-        ip -4 -o addr show "$IFACE" | awk 'NR==1{split($4,a,"/");print a[1]}')"
+        ip -4 -o addr show "$IFACE" < /dev/null | awk 'NR==1{split($4,a,"/");print a[1]}')"
 fi
 [ -n "$HEAD_IP" ] || { echo "launch_dcu.sh: could not resolve $IFACE on $NODE0" >&2; exit 1; }
 echo "launch_dcu.sh: controller $HEAD_IP:$PORT on $NODE0, $NODES agents on $NODELIST" >&2
@@ -128,12 +128,12 @@ trap 'exit 143' TERM
 srun "${SRUN_OPTS[@]}" --kill-on-bad-exit=1 -N "$NODES" --ntasks-per-node=1 -w "$NODELIST" \
     bash "$wrapper" "${DOCKER_OPTS[@]}" "${ENV_OPTS[@]}" "$IMAGE" \
     python -m chameleon.cluster --controller "$HEAD_IP:$PORT" \
-        --artifact-dir "$ARTIFACT_DIR" --timeout-s "$TIMEOUT" &
+        --artifact-dir "$ARTIFACT_DIR" --timeout-s "$TIMEOUT" < /dev/null &
 agents=$!
 
 srun "${SRUN_OPTS[@]}" -N1 -n1 -w "$NODE0" \
     bash "$wrapper" "${DOCKER_OPTS[@]}" "${ENV_OPTS[@]}" "$IMAGE" \
-    python -m chameleon "$COMMAND" --config "$CONFIG" "${EXTRA[@]+"${EXTRA[@]}"}" &
+    python -m chameleon "$COMMAND" --config "$CONFIG" "${EXTRA[@]+"${EXTRA[@]}"}" < /dev/null &
 controller=$!
 wait "$controller"
 wait "$agents"

@@ -1,5 +1,7 @@
 from pathlib import Path
 import subprocess
+import sys
+import tarfile
 from types import SimpleNamespace
 
 import pytest
@@ -16,7 +18,9 @@ def matrix(monkeypatch, tmp_path):
     import recovery_matrix
     monkeypatch.setattr(recovery_matrix, "RUNS", tmp_path)
     monkeypatch.setattr(recovery_matrix.shutil, "disk_usage", lambda _: SimpleNamespace(free=201<<30))
-    monkeypatch.setattr(subprocess, "check_output", lambda cmd, **kw: SHA if "HEAD" in cmd else "")
+    monkeypatch.delenv("SLURM_JOB_ID", raising=False)
+    monkeypatch.setattr(subprocess, "check_output",
+                        lambda cmd, **kw: "21 8 n[1-8]" if cmd[0]=="squeue" else SHA if "HEAD" in cmd else "")
     return recovery_matrix
 
 
@@ -62,22 +66,29 @@ def test_handoff_dry_run_checks_both_caches_and_only_three_cases(matrix, tmp_pat
 
 
 def test_diagnostic_separate_and_conditional(matrix, tmp_path, monkeypatch):
+    from test_recovery_report import fixture
     folder = tmp_path/"chameleon-run-formal"
     root = folder/"32g/runs/group/0/chameleon-8b-single_gpu-atomic256-r0-D1800"
     directory = cache(tmp_path,32)
     source = root/"measurements/measurements.json"
     save(root/"manifest.json", dict(commit=SHA,dirty=False,run_id=root.name,status="ok"))
-    formal = dict(run_id=root.name, status="ok", model=dict(cache=str(directory)),
-                  environment=[dict(cache_manifest_sha256=file_hash(directory/"cache.json"))])
-    monkeypatch.setattr(matrix.eval_record, "needs_rerouting_diagnostic",
-                        lambda m, spec: m["policy"] == "dynamic", raising=False)
+    def formal(policy):
+        _,_,m=fixture(root,policy=policy)
+        return dict(m,run_id=root.name,model=dict(cache=str(directory)),
+                    environment=[dict(cache_manifest_sha256=file_hash(directory/"cache.json"))])
     launches = []
-    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: launches.append((cmd,kw)))
-    args = ["diagnose","--expected-commit",SHA,"--formal-dir",str(folder)]
-    save(source, dict(formal,policy="rerouting"))
+    def run(cmd,**kw):
+        launches.append((cmd,kw))
+        out=Path(cmd[cmd.index("--output-dir")+1])
+        _,_,m=fixture(out,policy="rerouting")
+        save(out/"measurements/measurements.json",dict(m,kind="diagnostic",diagnostic="force_rerouting",
+                                                      shutdown=dict(clean=True,step_exit_code=0)))
+    monkeypatch.setattr(subprocess, "run",run)
+    args = ["rerouting-diag","--expected-commit",SHA,"--formal-dir",str(folder)]
+    save(source, formal("rerouting"))
     matrix.main(args)
     assert not launches and not list(tmp_path.glob("chameleon-diagnostic-*"))
-    save(source, dict(formal,policy="dynamic"))
+    save(source, formal("dynamic"))
     matrix.main(args)
     matrix.main(args)
     assert len(list(tmp_path.glob("chameleon-diagnostic-*"))) == 2
@@ -85,6 +96,8 @@ def test_diagnostic_separate_and_conditional(matrix, tmp_path, monkeypatch):
         assert cmd[-2:] == ["--debug-force-rerouting",source.as_posix()]
         out = Path(cmd[cmd.index("--output-dir")+1])
         assert out.name == "diagnostic" and not out.is_relative_to(folder)
+        assert read(out.parent/"diagnostic-report.json")["diagnostic"]["rerouting_completed"]
+        assert (out.parents[1]/"rerouting-diag.tar.gz.sha256").is_file()
         assert cmd[2] == "4" and options["stdin"] == subprocess.DEVNULL
         assert read(cmd[3])["matrix"][1]["diagnostic"] == "force_rerouting"
     save(directory/"cache.json", dict(read(directory/"cache.json"),updated=True))
@@ -96,6 +109,7 @@ def test_diagnostic_separate_and_conditional(matrix, tmp_path, monkeypatch):
 def test_capacity_oom_leaves_report_and_fails_handoff(matrix,tmp_path,monkeypatch):
     from chameleon.eval_record import measurement_header
     cache(tmp_path,32)
+    cache(tmp_path,64)
     def fail_capacity(cmd, **kwargs):
         cfg=read(cmd[cmd.index("--config")+1])
         row=cfg["matrix"][0]
@@ -108,3 +122,118 @@ def test_capacity_oom_leaves_report_and_fails_handoff(matrix,tmp_path,monkeypatc
     report,=tmp_path.glob("chameleon-run-*/32g/formal-report.json")
     row,=read(report)["formal"]
     assert row["oom"] is True and not row["complete"]
+    assert (report.parents[1]/"nofault32.tar.gz.sha256").is_file()
+
+
+def test_all_cache_problems_before_first_launch(matrix,tmp_path,monkeypatch):
+    a,b = cache(tmp_path,32),cache(tmp_path,64)
+    monkeypatch.setattr(subprocess,"run",lambda *a,**kw: pytest.fail("premature launch"))
+    args=["single32","--expected-commit",SHA]
+    (a/"labels.npy").unlink()
+    (b/"cache.json").unlink()
+    (b/"effective.json").unlink()
+    with pytest.raises(FileNotFoundError) as error:
+        matrix.main(args)
+    for path in (a/"labels.npy", b/"cache.json", b/"effective.json"):
+        assert str(path) in str(error.value)
+    a,b=cache(tmp_path/"other",32),cache(tmp_path/"other",64)
+    (a/"labels.npy").write_bytes(b"changed")
+    (b/"sample_ids.npy").write_bytes(b"bad")
+    (b/"effective.json").write_text("[]")
+    with pytest.raises(ValueError) as error:
+        matrix.main(args+["--cache-root",str(b.parents[1])])
+    assert all(key in str(error.value) for key in ("labels","sample_ids","effective.json"))
+    assert not list(tmp_path.glob("chameleon-*"))
+
+
+def test_only_existing_eight_node_allocation(matrix,monkeypatch):
+    table="20 4 n[1-4]\n21 8 n[5-12]\n22 8 n[13-20]\n23 16 n[21-36]"
+    monkeypatch.setattr(subprocess,"check_output",lambda *a,**kw: table)
+    for job in (None,20,23,99):
+        with pytest.raises(ValueError,match="--jobid"):
+            matrix.existing_allocation(job)
+    assert matrix.existing_allocation(21)=="21"
+    monkeypatch.setenv("SLURM_JOB_ID","22")
+    assert matrix.existing_allocation(None)=="22"
+
+
+@pytest.mark.parametrize("actions,names", [([],["nofault32","single32","single64"]),
+                                           (["single64"],["single64"]),(["single32"],["single32"]),
+                                           (["nofault32"],["nofault32"])])
+def test_cases_and_independent_archives(matrix,tmp_path,monkeypatch,actions,names):
+    import run_eval_matrix
+    from chameleon.eval_record import measurement_header
+    cache(tmp_path,32)
+    cache(tmp_path,64)
+    events=[]
+    monkeypatch.setattr(matrix.shutil,"disk_usage",lambda _: SimpleNamespace(free=200*10**9))
+    monkeypatch.setattr(matrix.time,"sleep",events.append)
+    def launch(cmd,**kw):
+        assert cmd[cmd.index("--jobid")+1]=="21"
+        assert "--soft-root" not in cmd and "--debug-force-rerouting" not in cmd
+        if cmd[0] != "bash":
+            assert kw["stdin"]==subprocess.DEVNULL
+            monkeypatch.setattr(sys,"argv",cmd[2:])
+            return run_eval_matrix.main()
+        cfg=read(cmd[3])
+        row,=[r for r in cfg["matrix"] if r["run_id"]==cmd[cmd.index("--run-id")+1]]
+        root=Path(cmd[cmd.index("--output-dir")+1])
+        spec=read(row["reference_spec"])
+        case=spec["case_id"]
+        name=("nofault" if case=="no_fault" else "single")+str(cfg["world_size"])
+        events.append(name)
+        m=measurement_header(spec,row,root)
+        count=spec["train_iters"]
+        m.update(status="ok",progress_highwater=count,lifecycle=dict(init_s=1.,teardown_s=1.),
+                 shutdown=dict(clean=True,step_exit_code=0),
+                 steps=[dict(iteration=i,loss=1.,commit_interval_s=1.,stage=0,tokens=80,samples=32,peak_reserved_bytes=110)
+                        for i in range(1,count+1)],
+                 stages=[dict(window_iterations=w,t_s=1.,alive_gpus=32) for w in spec["contract"]["steady_window"]])
+        if case=="single_gpu":
+            m["continuous_policy"]=dict(rule="all_survivors")
+            m["recoveries"]=[dict(policy="dynamic",recovery_credit_steps=1,wall_s=3.,net_s=2.,failed_ranks=[13],
+                                  active_ranks=[i for i in range(spec["world_size"]) if i!=13])]
+        save(root/"measurements/measurements.json",m)
+        (root/"cluster.authkey").write_text("private")
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(subprocess,"run",launch)
+    matrix.main([*actions,"--expected-commit",SHA])
+    assert events==([names[0],15,names[1],15,names[2]] if len(names)>1 else names)
+    out,=tmp_path.glob("chameleon-run-*")
+    assert len(list(out.glob("*.tar.gz")))==len(names)
+    for name in names:
+        path=out/f"{name}.tar.gz"
+        assert path.with_suffix(".gz.sha256").read_text().split()==[file_hash(path),path.name]
+        with tarfile.open(path) as tar:
+            assert not any("authkey" in n for n in tar.getnames())
+            measured,=[n for n in tar.getnames() if n.endswith("/measurements.json")]
+            assert ("no_fault" in measured)==(name=="nofault32")
+            assert f"{name[-2:]}g/" in measured
+    if len(names)>1:
+        assert len(read(out/"64g/formal-report.json")["formal"])==3
+        single,=out.glob("32g/runs/*/0/*single_gpu*/measurements/measurements.json")
+        assert "no_fault" in read(single)["no_fault_reference"] and read(single)["ettr"]==pytest.approx(7/9)
+
+
+def test_disk_limit_before_launch(matrix,tmp_path,monkeypatch):
+    cache(tmp_path,32)
+    cache(tmp_path,64)
+    monkeypatch.setattr(matrix.shutil,"disk_usage",lambda _: SimpleNamespace(free=200*10**9-1))
+    with pytest.raises(ValueError,match="200 GB"):
+        matrix.main(["--expected-commit",SHA])
+    assert not list(tmp_path.glob("chameleon-*"))
+
+
+def test_probe_every_node_on_pinned_step(tmp_path,monkeypatch):
+    from chameleon.eval_preflight import select_idle, IDLE_SCRIPT
+    nodes = [f"n{i}" for i in range(1,9)]
+    monkeypatch.setattr(subprocess,"check_output",lambda cmd,**kw:
+                        "20 16 m[1-16]\n21 8 n[1-8]" if cmd[0]=="squeue" else "\n".join(nodes))
+    def probe(cmd,**kw):
+        assert cmd==["srun","--overlap","--jobid=21","-w","n[1-8]","-N","8","--ntasks-per-node=1","python3",IDLE_SCRIPT]
+        assert kw["stdin"]==subprocess.DEVNULL
+        return SimpleNamespace(stdout="n1 BUSY\n"+"\n".join(n+" TRUE_IDLE" for n in nodes[1:]),stderr="",returncode=0)
+    monkeypatch.setattr(subprocess,"run",probe)
+    assert select_idle(tmp_path,4,"21",None)[1]==nodes[1:5]
+    with pytest.raises(ValueError,match="only 7 eligible"):
+        select_idle(tmp_path,8,"21",None)

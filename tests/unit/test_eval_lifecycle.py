@@ -3,6 +3,7 @@ from contextlib import nullcontext
 import os
 from pathlib import Path
 import runpy
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -34,7 +35,8 @@ def launch(tmp_path, monkeypatch):
                       steps=[dict(iteration=1), dict(iteration=2)],
                       terminal_commit_wall_ns=epoch*10**9+750_000_000)
         record.update(changes)
-        def start(argv):
+        def start(argv, *, stdin):
+            assert stdin==subprocess.DEVNULL
             (root/"train-ready.json").touch()
             if shutdown is not None:
                 save(root/"control/shutdown.json",shutdown)
@@ -55,7 +57,7 @@ def launch(tmp_path, monkeypatch):
                         save(pending, record)
                 return os.listdir(path)
             monkeypatch.setitem(supervise.__globals__, "os", SimpleNamespace(listdir=refresh))
-        monkeypatch.setitem(supervise.__globals__, "subprocess", SimpleNamespace(Popen=start))
+        monkeypatch.setitem(supervise.__globals__, "subprocess", SimpleNamespace(Popen=start,DEVNULL=subprocess.DEVNULL))
         result = supervise(root, ["fixture"], config, "case")
         measured = read(pending.with_name("measurements.json"))
         assert read(root/"manifest.json")["lifecycle"] == measured["lifecycle"] == read(root/"lifecycle.json")

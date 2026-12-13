@@ -301,7 +301,8 @@ def test_supervisor_terminal_visibility_grace(tmp_path, monkeypatch, visible):
     pending = tmp_path/"measurements/pending.json"
     epoch = 1_700_000_000
     clock = NS(now=0.)
-    def launch(argv):
+    def launch(argv, *, stdin):
+        assert stdin==subprocess.DEVNULL
         (tmp_path/"train-ready.json").touch()
         save(pending, {"status": "ok", "issues": []})
         return nullcontext(NS(poll=lambda: 0 if clock.now >= 1 else None))
@@ -311,7 +312,7 @@ def test_supervisor_terminal_visibility_grace(tmp_path, monkeypatch, visible):
         if visible and clock.now >= 1.2 and not terminal.exists():
             terminal.touch()
             os.utime(terminal, (epoch + .75, epoch + .75))
-    monkeypatch.setitem(supervisor.__globals__, "subprocess", NS(Popen=launch))
+    monkeypatch.setitem(supervisor.__globals__, "subprocess", NS(Popen=launch,DEVNULL=subprocess.DEVNULL))
     monkeypatch.setitem(supervisor.__globals__, "time",
                         NS(monotonic=lambda: clock.now, time=lambda: epoch + clock.now, sleep=sleep))
     rc = supervisor(tmp_path, ["local"], None, None)

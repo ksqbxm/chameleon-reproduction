@@ -70,7 +70,7 @@ def supervise(directory, argv, config, run_id):
     pending.parent.mkdir(parents=True, exist_ok=True)
     begin = time.monotonic()
     ready_at = terminal_at = None
-    with subprocess.Popen(argv) as step:
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL) as step:
         # Stop only this srun step, whose node-local wrappers own the Docker CIDs.
         previous = signal.signal(signal.SIGTERM, lambda *_: step.terminate())
         try:

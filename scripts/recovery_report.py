@@ -50,6 +50,7 @@ def summarize(m):
              transfer_calibration_s=m.get("transfer_calibration_s"), t_s=steady,
              window_iterations=m["stages"][-1]["window_iterations"] if m["stages"] else [],
              phases={k:rec.get(k) for k in PHASES} if rec else {}, lifecycle=m.get("lifecycle"),
+             shutdown=m.get("shutdown"),
              loss=[s["loss"] for s in steps], peak_recovery_bytes=rec.get("recovery_peak_bytes"))
     if world==32:
         limit=len(T6_LOSS) if policy=="rerouting" else 2

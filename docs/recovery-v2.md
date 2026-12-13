@@ -7,32 +7,46 @@
 - 在 zz-login02 上使用 Python 3.12 或更高版本、Git、Bash、Slurm 和已有分配。使用单独的新检出目录，确认能运行本地脚本和计算节点上的容器。不要改动各系统已有工作区。
 - 固定分支为 `codex/chameleon-recovery-v2`。用交付消息中的 40 位远端 SHA 替换命令中的 `PINNED_SHA`。使用固定值能检测后续分支移动。脚本会核对 HEAD 和所有未跟踪及已修改文件。
 - 默认只读 `/public/home/qianyj1/harry/lxh/e2e_runs/ws4-20261211-v2/shared_cache` 下的 `32g/8b` 和 `64g/8b`。可用 `--cache-root` 指向同结构的已有缓存。先核对合同、五个数组和两个元数据文件的 SHA-256，固定 cache.json 摘要。各计算节点再次验签，控制器检查有效配置、样本顺序和内容锚点。缺文件、验签失败或环境不符时停止，不导出或修改样本。
-- 所有输出由脚本在 `/public/home/qianyj1/harry/lxh/e2e_runs/` 下创建新目录。可用空间必须超过 200 GiB。无需写 checkpoint，不删除旧数据。作业内节点按 check_idle.py 的当次结果选择，可传 `--jobid` 指定已有分配。无需取消共享作业。
+- 正式运行即使只选单项也会在首个 step 前检查两种规模，列出全部缺失文件，文件齐全后汇总验签错误。诊断只核对正式 single32 使用的 32 卡缓存。所有产物在 `/public/home/qianyj1/harry/lxh/e2e_runs/` 下新建目录，每项启动前要求至少 200 GB 可用空间（200,000,000,000 字节）。
+- 全程锁定同一个 RUNNING 的 8 节点分配。优先使用命令行 `--jobid`、当前 Slurm 分配或唯一符合条件的分配。有歧义时列出可选 ID 并停止。每项用 check_idle.py 实测全部 8 节点，32 卡取 4 个 TRUE_IDLE 节点，64 卡需 8 个。仅启动 srun step，标准输入均接 /dev/null，不取消分配。
 - 正式运行关闭逐操作计时、预演和状态摘要校验，检查 TORCH_COMPILE_DISABLE=1。独立的 transfer calibration、profile、容量验证和候选预计算发生在训练开始前。precompute_s 包含所有初始单卡故障位置的方案生成，计入启动成本。
 
 ## 启动命令
 
-在新检出目录执行以下命令，每次调用都核对交付 SHA。dry-run 只校验并打印发射命令，不申请计算节点。
+先在 zz-login02 创建独立工作树。将 PINNED_SHA 全部替换为执行单中的完整提交号。dry-run 核对检出、缓存和空间并打印命令。正式启动才实测节点。
 
 ```bash
+cd /public/home/qianyj1/harry/lxh/e2e_runs &&
+git clone --branch codex/chameleon-recovery-v2 --single-branch https://github.com/ksqbxm/chameleon-reproduction.git chameleon-code-PINNED_SHA &&
+cd chameleon-code-PINNED_SHA &&
+git checkout --detach PINNED_SHA &&
 python3 -B scripts/recovery_matrix.py dry-run --expected-commit PINNED_SHA
+```
+
+预检成功后在同一目录运行默认三项。
+
+```bash
 python3 -B scripts/recovery_matrix.py run --expected-commit PINNED_SHA
 ```
 
-默认按下表顺序执行。若分配大小不同，可分别追加 `--world-size 32` 或 `--world-size 64`。初始 TP1 × PP8，保留原切分，不在容量不足时提高初始 PP。动态并行恢复可重选 PP、DP 和非均匀切分。
+可将 `run` 换为下表任一单项，也可以省略 `run` 执行默认三项。初始 TP1 × PP8，保留原切分，不在容量不足时提高初始 PP。动态并行恢复可重选 PP、DP 和非均匀切分。
 
-| 规模 | 场景 | 正式提交数 | 稳态窗口 | 故障 |
-|---|---|---:|---|---|
-| 32 | no_fault | 5 | 3、4、5 | 无 |
-| 32 | single_gpu | 7 | 5、6、7 | 第 2 步提交后杀物理 rank 13 |
-| 64 | single_gpu | 7 | 5、6、7 | 同上 |
+| 单项 | 场景 | 正式提交数 | 稳态窗口 | 故障 | 预计分钟 |
+|---|---|---:|---|---|---:|
+| nofault32 | no_fault | 5 | 3、4、5 | 无 | 7–12 |
+| single32 | single_gpu | 7 | 5、6、7 | 第 2 步提交后杀物理 rank 13 | 联跑 6–12，单跑 8–16 |
+| single64 | single_gpu | 7 | 5、6、7 | 同上 | 10–20 |
+
+估时依据为旧 T6 的 32 卡启动约 210 秒，7 次提交间隔合计约 203 秒，未含完整退出。新版跨节点校准、容量试跑、网络与打包会影响实际时间。上表仅供排期，不含等待资源。联跑时 single32 复用 nofault32 冻结的布局，并保留配对 ETTR。单独启动不会借用其他目录的对照。
+
+控制器及 TCPStore 分别动态绑定端口。逐项检查 `control/shutdown.json` 及测量中的 `shutdown`，要求所有 agent 返回、worker 已退出、端口没有监听且可重新绑定、step 退出码为 0。任何一项失败即停止。每项结束后单独写入 `单项名.tar.gz` 和 `单项名.tar.gz.sha256`，失败时也保留已有证据。联跑只在相邻项间等待 15 秒。可在打印的 Matrix directory 内运行 `sha256sum -c *.tar.gz.sha256`。
 
 ## 条件诊断
 
-先查看正式 32 卡 single_gpu 的 policy。已选 rerouting 时无需运行诊断。选中 dynamic 后，用正式 run 打印的整个 chameleon-run-... 目录替换 `FORMAL_DIR`，包括单独跑 32 卡时的目录。
+查看终端的 `single32 policy=...`，或在 `32g/formal-report.json` 的 formal 数组中找到 case_id 为 single_gpu 的 policy。只有 dynamic 才运行下面的命令，预计 8–15 分钟。rerouting 直接跳过，缺失或不一致时先排查。按提示粘贴该次 Matrix directory 打印的 chameleon-run-... 完整路径。非交互调用可追加 `--formal-dir FORMAL_DIR`。
 
 ```bash
-python3 -B scripts/recovery_matrix.py diagnose --expected-commit PINNED_SHA --formal-dir FORMAL_DIR
+python3 -B scripts/recovery_matrix.py rerouting-diag --expected-commit PINNED_SHA
 ```
 
 脚本核对同一提交、清洁检出记录、工作负载、注入位置、选择结果和缓存。若正式已选改道，直接退出且不创建目录。尚无决策证据时不能诊断。动态已选但随后迁移失败时，仍可根据记录复查改道。只有独立诊断配置加 `--debug-force-rerouting` 才覆盖执行策略，保留正常评分和显存过滤。诊断不计入 ETTR 或正式对比。另一开关 `--debug-validate-state` 仅用于单独的无恢复计时校验，与强制改道互斥。

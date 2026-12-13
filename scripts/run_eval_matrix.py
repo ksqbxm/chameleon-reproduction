@@ -15,8 +15,10 @@ from chameleon.eval_io import external, file_hash, read, save
 from chameleon.eval_record import WORLD_SIZES, applicable_intervals, projection_record
 
 
-def pair_ettr(paths):
+def pair_ettr(paths, *, reference=None):
     measured = [(Path(path), read(path)) for path in paths]
+    if reference:
+        measured.append((Path(reference), read(reference)))
     if any(m.get("diagnostic") or m.get("kind") == "diagnostic" for _,m in measured):
         raise ValueError("diagnostic runs cannot enter ETTR comparisons")
     ref = next(((p,m) for p,m in measured if m["case_id"] == "no_fault" and m["status"] == "ok"), None)
@@ -24,7 +26,7 @@ def pair_ettr(paths):
         return
     ref_path, baseline = ref
     for path, m in measured:
-        if m["status"] != "ok":
+        if m["status"] != "ok" or (reference and path == Path(reference)):
             continue
         if (m["layout_id"] != baseline["layout_id"] or m["evidence_identity"] != baseline["evidence_identity"]
                 or workload_contract(m) != workload_contract(baseline)):
@@ -48,6 +50,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("action", choices=("export", "run", "dry-run"))
     p.add_argument("--config", required=True, type=Path)
+    p.add_argument("--case-id", choices=("no_fault","single_gpu"), help="one local 8B case")
     p.add_argument("--world-size", type=int, choices=WORLD_SIZES, help="defaults to the configuration size")
     p.add_argument("--cache-root", required=True, type=Path)
     p.add_argument("--soft-root", type=Path)
@@ -89,6 +92,8 @@ def main():
                 *(["--dry-run"] if args.action == "dry-run" else []),
                 "--", "--run-id", row["run_id"], "--cache-dir", cache.as_posix(), "--output-dir", out.as_posix()]
     specs = {row["reference_spec"]: read(row["reference_spec"]) for row in cfg["matrix"]}
+    if args.case_id and (not local or not any(s["case_id"] == args.case_id for s in specs.values())):
+        p.error("--case-id requires a matching local 8B row")
     for row in cfg["matrix"]:
         spec = specs[row["reference_spec"]]
         if stable_hash(spec) != row["reference_hash"] or atomic and spec["world_size"] != world:
@@ -97,6 +102,8 @@ def main():
             applicable_intervals(spec, row["D"])
     for row in cfg["matrix"]:
         spec = specs[row["reference_spec"]]
+        if args.case_id and spec["case_id"] != args.case_id:
+            continue
         contract = workload_contract(spec)
         group = stable_hash([contract,spec["mode"]])
         cache = caches/f"{world}g"/spec["model_name"] if atomic else caches/stable_hash([contract,spec["train_iters"]])
@@ -111,7 +118,8 @@ def main():
     if args.action == "export":
         return
     for group, rows in groups.items():
-        manifest = root/"groups"/(group+".json")
+        suffix = "-"+args.case_id if args.case_id else ""
+        manifest = root/"groups"/(group+suffix+".json")
         evidence = read(manifest) if manifest.exists() else dict(attempts=[],comparison=[])
         if args.action == "run" and evidence["comparison"]:
             continue
@@ -172,7 +180,11 @@ def main():
                 continue
             if args.action == "run":
                 if atomic:
-                    pair_ettr(paths)
+                    baseline = root/"groups"/(group+"-no_fault.json")
+                    reference = None
+                    if args.case_id == "single_gpu" and baseline.exists():
+                        reference, = read(baseline)["comparison"]
+                    pair_ettr(paths, reference=reference)
                 save(manifest,dict(evidence,cohort=cohort,comparison=paths,unmeasured=unmeasured))
             break
 

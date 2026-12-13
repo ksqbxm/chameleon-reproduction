@@ -39,9 +39,13 @@ def idle_command(job, hosts, count):
             "--ntasks-per-node=1", "python3", IDLE_SCRIPT]
 
 
+def running_allocations():
+    return subprocess.check_output(["squeue", "-h", "-u", getpass.getuser(), "-t", "RUNNING",
+                                    "-o", "%i %D %N"], text=True, stdin=subprocess.DEVNULL)
+
+
 def select_idle(run, count, jobid, nodelist):
-    table = subprocess.check_output(["squeue", "-h", "-u", getpass.getuser(), "-t", "RUNNING",
-                                     "-o", "%i %D %N"], text=True)
+    table = running_allocations()
     job, size, hosts = allocation(table, count, jobid)
     nodes = nodes_for(hosts, size)
     if nodelist:

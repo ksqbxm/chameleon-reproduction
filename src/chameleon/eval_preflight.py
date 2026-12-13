@@ -11,7 +11,7 @@ def allocation(table, count, jobid=None):
     eligible = []
     for line in table.splitlines():
         job, size, hosts = line.split()
-        if job.isdecimal() and int(size) >= count and (jobid is None or jobid == job):
+        if job.isdecimal() and size.isdecimal() and int(size) >= count and (jobid is None or jobid == job):
             eligible.append((int(size), int(job), hosts))
     if not eligible:
         raise ValueError(f"no eligible RUNNING allocation with {count} nodes")
@@ -53,6 +53,11 @@ def select_idle(run, count, jobid, nodelist):
         if not subset or not set(subset) <= set(nodes) or len(subset) != len(set(subset)):
             raise ValueError("requested nodes outside allocation or duplicated")
         nodes, hosts = subset, nodelist
+    if "a14r4n15" in nodes:
+        nodes.remove("a14r4n15")
+        if len(nodes) < count:
+            raise ValueError(f"only {len(nodes)} nodes after excluding a14r4n15; need {count}")
+        hosts = ",".join(nodes)
     argv = idle_command(job, hosts, len(nodes))
     result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
     save(run / "preflight/probe.json", dict(job=job, argv=argv, stdout=result.stdout,

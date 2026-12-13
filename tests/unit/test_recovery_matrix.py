@@ -146,15 +146,43 @@ def test_all_cache_problems_before_first_launch(matrix,tmp_path,monkeypatch):
     assert not list(tmp_path.glob("chameleon-*"))
 
 
-def test_only_existing_eight_node_allocation(matrix,monkeypatch):
-    table="20 4 n[1-4]\n21 8 n[5-12]\n22 8 n[13-20]\n23 16 n[21-36]"
+def test_existing_allocation_requires_at_least_eight_nodes(matrix,monkeypatch):
+    table="20 7 n[1-7]\n21 8 n[8-15]\n22 8 n[16-23]\n23 16 n[24-39]\n24 N/A unknown"
     monkeypatch.setattr(subprocess,"check_output",lambda *a,**kw: table)
-    for job in (None,20,23,99):
+    for job in (None,20,24,99):
         with pytest.raises(ValueError,match="--jobid"):
             matrix.existing_allocation(job)
     assert matrix.existing_allocation(21)=="21"
+    assert matrix.existing_allocation(23)=="23"
     monkeypatch.setenv("SLURM_JOB_ID","22")
     assert matrix.existing_allocation(None)=="22"
+
+
+@pytest.mark.parametrize("job,count", [("1398510",4),("1398510",8),("1403882",8)])
+def test_larger_allocation_probe_excludes_bad_node(matrix,tmp_path,monkeypatch,job,count):
+    import atomic_launch
+    hosts = {"1398510":"a12r3n[08-12,14-20],f14r1n09", "1403882":"a14r4n[01-33]"}
+    nodes = {"1398510":[f"a12r3n{i:02}" for i in range(8,21) if i!=13]+["f14r1n09"],
+             "1403882":[f"a14r4n{i:02}" for i in range(1,34)]}
+    table = "\n".join(f"{j} {len(nodes[j])} {hosts[j]}" for j in hosts)
+    def query(cmd,**kwargs):
+        if cmd[0]=="squeue":
+            return table
+        assert cmd==["scontrol","show","hostnames",hosts[job]]
+        return "\n".join(nodes[job])
+    eligible=[n for n in nodes[job] if n!="a14r4n15"]
+    def probe(cmd,**kwargs):
+        assert cmd[0]=="srun" and f"--jobid={job}" in cmd and cmd[-1].endswith("/check_idle.py")
+        assert cmd[cmd.index("-w")+1]==(hosts[job] if job=="1398510" else ",".join(eligible))
+        assert cmd[cmd.index("-N")+1]==str(len(eligible)) and kwargs["stdin"]==subprocess.DEVNULL
+        output="\n".join(n+(" BUSY" if n==eligible[0] else " TRUE_IDLE") for n in reversed(eligible))
+        return SimpleNamespace(stdout=output,stderr="",returncode=0)
+    monkeypatch.setattr(subprocess,"check_output",query)
+    monkeypatch.setattr(subprocess,"run",probe)
+    selected=matrix.existing_allocation(int(job))
+    atomic_launch.select(tmp_path,count,False,job=selected,local=True)
+    result=read(tmp_path/"preflight/result.json")
+    assert result["job"]==job and result["nodes"]==eligible[1:count+1]
 
 
 @pytest.mark.parametrize("actions,names", [([],["nofault32","single32","single64"]),

@@ -8,7 +8,7 @@
 - 固定分支为 `codex/chameleon-recovery-v2`。用交付消息中的 40 位远端 SHA 替换命令中的 `PINNED_SHA`。使用固定值能检测后续分支移动。脚本会核对 HEAD 和所有未跟踪及已修改文件。
 - 默认只读 `/public/home/qianyj1/harry/lxh/e2e_runs/ws4-20261211-v2/shared_cache` 下的 `32g/8b` 和 `64g/8b`。可用 `--cache-root` 指向同结构的已有缓存。先核对合同、五个数组和两个元数据文件的 SHA-256，固定 cache.json 摘要。各计算节点再次验签，控制器检查有效配置、样本顺序和内容锚点。缺文件、验签失败或环境不符时停止，不导出或修改样本。
 - 正式运行即使只选单项也会在首个 step 前检查两种规模，列出全部缺失文件，文件齐全后汇总验签错误。诊断只核对正式 single32 使用的 32 卡缓存。所有产物在 `/public/home/qianyj1/harry/lxh/e2e_runs/` 下新建目录，每项启动前要求至少 200 GB 可用空间（200,000,000,000 字节）。
-- 全程锁定同一个 RUNNING 的 8 节点分配。优先使用命令行 `--jobid`、当前 Slurm 分配或唯一符合条件的分配。有歧义时列出可选 ID 并停止。每项用 check_idle.py 实测全部 8 节点，32 卡取 4 个 TRUE_IDLE 节点，64 卡需 8 个。仅启动 srun step，标准输入均接 /dev/null，不取消分配。
+- 全程锁定同一个至少有 8 个节点的 RUNNING 分配。优先使用命令行 `--jobid`、当前 Slurm 分配或唯一符合条件的分配。有歧义时列出可选 ID 并停止。每项先排除 `a14r4n15`，再用 check_idle.py 实测其余节点，32 卡取 4 个 TRUE_IDLE 节点，64 卡需 8 个。仅启动 srun step，标准输入均接 /dev/null，不取消分配。
 - 正式运行关闭逐操作计时、预演和状态摘要校验，检查 TORCH_COMPILE_DISABLE=1。独立的 transfer calibration、profile、容量验证和候选预计算发生在训练开始前。precompute_s 包含所有初始单卡故障位置的方案生成，计入启动成本。
 
 ## 启动命令

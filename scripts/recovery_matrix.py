@@ -82,12 +82,12 @@ def check_caches(root, formal):
 def existing_allocation(jobid):
     requested = str(jobid) if jobid is not None else os.environ.get("SLURM_JOB_ID")
     eligible = [job for job,size,_ in map(str.split,running_allocations().splitlines())
-                if job.isdecimal() and size=="8"]
+                if job.isdecimal() and size.isdecimal() and int(size) >= 8]
     if requested in eligible:
         return requested
     if not requested and len(eligible)==1:
         return eligible[0]
-    raise ValueError(f"specify --jobid for one existing RUNNING 8-node allocation, eligible IDs {eligible}")
+    raise ValueError(f"specify --jobid for one RUNNING allocation with at least 8 nodes, eligible IDs {eligible}")
 
 
 def check_space():

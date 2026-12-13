@@ -49,5 +49,5 @@ def assemble(selected, calibration):
     profile = dict(schema_version=4,identity=identity,metrics=metrics,stage_profiles=selected,
                    steps=[dict(step_id=selected[0]["steps"][-1]["step_id"],trace=list(chain.from_iterable(p["steps"][-1]["trace"] for p in selected)),
                                memory=dict(modules=modules,kind=selected[0]["steps"][-1]["memory"]["kind"]))],
-                   calibrations=[calibration])
+                   calibrations=calibration if isinstance(calibration,list) else [calibration])
     return profile

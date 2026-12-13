@@ -170,6 +170,9 @@ class NodeAgent:
 
     def handle(self, request):
         command = request["command"]
+        if command == "calibrate":
+            from .transfer_calibration import agent_calibration
+            return agent_calibration(request), []
         if command == "capacity":
             import torch
             from .profiler import device_identity

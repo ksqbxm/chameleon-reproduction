@@ -75,6 +75,15 @@ def test_registration_places_ranks_on_both_nodes(cluster):
                                                   "generation-7")
 
 
+def test_cross_node_calibration_on_two_cpu_agents(cluster):
+    from chameleon.transfer_calibration import cross_node_calibration, calibration_times_s
+    report = cross_node_calibration(cluster, "cpu", (4, 65536), 4, iterations=1)
+    times, bootstrap = calibration_times_s(report)
+    assert bootstrap > 0 and all(t > 0 for t in times.values()) and len(times) == 4
+    assert list(report["audit"]["worker_nodes"].values()) == [0,0,1,1]
+    assert all(not r["leaked_pids"] for r in cluster.audit())
+
+
 def test_relayed_workers_train_and_match_the_independent_reference(cluster):
     import torch
     from chameleon.model import build_initial_model

@@ -1,7 +1,7 @@
-"""In-memory Algorithm 1 cache; policy scoring and survivor state stay uncached."""
+"""In-memory candidate cache. Live inventories, migration ACKs and scoring are never cached."""
 
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 from .contracts import stable_hash
 from .planner import DynamicPlan, NoFeasibleDynamicPlanError, Planner
@@ -28,10 +28,11 @@ class _Entry:
 
 
 class PlanCache:
-    """Cache only D-independent dynamic searches for exact recovery inputs."""
+    """Cache topology-dependent search results across optimizer commits."""
 
     def __init__(self):
         self._entries: dict[str, _Entry] = {}
+        self._routes = {}
         self._hits = 0
         self._misses = 0
 
@@ -41,20 +42,19 @@ class PlanCache:
 
     def clear(self):
         self._entries.clear()
+        self._routes.clear()
         self._hits = 0
         self._misses = 0
 
     def key(self, planner: Planner, recovery_state) -> str:
         """Bind topology/failure, model/config, full profile and search limits; omit D."""
-        failure = asdict(recovery_state.failure)
-        failure["failed_worker_ids"] = tuple(sorted(failure["failed_worker_ids"]))
         return stable_hash({
-            "schema_version": 1,
+            "schema_version": 2,
             "state": {
-                "recovery_id": recovery_state.recovery_id,
-                "cluster": asdict(recovery_state.cluster),
-                "failure": failure,
-                "survivor": asdict(recovery_state.survivor_state),
+                "generation": recovery_state.cluster.generation,
+                "batch": recovery_state.cluster.global_batch_size,
+                "workers": [[asdict(w) if w else None for w in row] for row in recovery_state.pipeline_workers],
+                "failed_worker_ids": sorted(recovery_state.failure.failed_worker_ids),
                 "layouts": recovery_state.layouts,
                 "pipeline_micro_batches": recovery_state.pipeline_micro_batches,
             },
@@ -69,7 +69,14 @@ class PlanCache:
             },
         })
 
-    def search(self, planner: Planner, recovery_state) -> DynamicSearchLookup:
+    def routing(self, planner, state, build):
+        key = self.key(planner, state)
+        hit = key in self._routes
+        if not hit:
+            self._routes[key] = build()
+        return deepcopy(self._routes[key]), hit
+
+    def search(self, planner: Planner, recovery_state, *, template=None) -> DynamicSearchLookup:
         key = self.key(planner, recovery_state)
         if key in self._entries:
             self._hits += 1
@@ -77,7 +84,11 @@ class PlanCache:
             return DynamicSearchLookup(key, True, entry.plan, entry.reasons, entry.rejected_plan)
         self._misses += 1
         try:
-            entry = _Entry(planner.best_dynamic_plan(recovery_state.survivor_state), (), None)
+            survivors = recovery_state.survivor_state
+            # Qwen's logical split depends on the number of survivors, before physical matching.
+            plan = (planner.best_dynamic_plan(survivors) if template is None else
+                    replace(template, survivors=tuple(sorted(survivors.workers, key=lambda w:w.worker_id))))
+            entry = _Entry(plan, (), None)
         except NoFeasibleDynamicPlanError as error:
             entry = _Entry(None, error.reasons, error.rejected_plan)
         self._entries[key] = deepcopy(entry)

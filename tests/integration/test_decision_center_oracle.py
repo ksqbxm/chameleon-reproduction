@@ -178,7 +178,7 @@ def test_rerouting_preserves_layout_and_routes_all_logical_tasks_evenly(dp, nm, 
     assert other.memory == rerouting.memory
 
 
-def test_rerouting_activation_memory_counts_each_logical_stream_but_static_state_once():
+def test_rerouting_counts_live_graphs_and_static_state_once():
     center, state, profile = scenario()
     rerouting, _ = center.evaluate_candidates(state, profile)
     estimator = Estimator(profile, expected_identity=profile["identity"], layer_modules=("blocks.0", "blocks.1"))
@@ -187,11 +187,10 @@ def test_rerouting_activation_memory_counts_each_logical_stream_but_static_state
         stage = row["stage"]
         base = baseline.stages[stage]
         static = base["static_layer_bytes"] + baseline.derivation["extra_static_bytes"][stage]
-        # Remove static bytes from Eq.14 to obtain one stream's live activations.
-        activation = base["peak_bytes"] - static
-        streams = 2 if row["worker_id"] == "worker-2" else 1
-        assert row["activation_streams"] == streams
-        assert row["peak_bytes"] == static + streams * activation
+        # The two overlapping 1F1B queues on worker-2 reach three live graphs, not four.
+        slots = 3 if row["worker_id"] == "worker-2" else 1
+        assert row["activation_slots"] == slots
+        assert row["peak_bytes"] == static + slots * (base["peak_bytes"] - static) / base["activation_slots"]
 
 
 @pytest.mark.parametrize("module,kind", [("embedding", "parameter"), ("blocks.0", "exp_avg"),
@@ -233,7 +232,7 @@ def test_oom_produces_numeric_memory_diagnostics_and_no_selected_policy():
 
 
 @pytest.mark.parametrize("capacity,r_dp,r_pp,winner", [(400, (3,), (1,), "rerouting"),
-                                                      (380, (1,), (3,), "dynamic")])
+                                                      (350, (1,), (3,), "dynamic")])
 def test_real_memory_estimates_can_exclude_either_policy_independently(capacity, r_dp, r_pp, winner):
     center, state, profile = scenario(capacity=capacity, r_dp=r_dp, r_pp=r_pp, failures=(1,))
     candidates = center.evaluate_candidates(state, profile)

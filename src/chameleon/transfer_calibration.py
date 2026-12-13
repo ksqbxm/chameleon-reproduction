@@ -43,20 +43,22 @@ def _calibration_worker(rank, device, backend, ports, directory, sizes, warmup,
         if device == "cuda":
             torch.cuda.set_device(target)
         record["device_identity"] = device_identity(target)
-        dist.init_process_group(
-            backend, init_method=f"tcp://127.0.0.1:{ports[0]}", rank=rank, world_size=2,
-            timeout=timedelta(seconds=timeout_s),
-        )
+        def initialize(port):
+            timeout = timedelta(seconds=timeout_s)
+            if isinstance(port, tuple):
+                from .runtime import _make_store
+                rendezvous = dict(store=_make_store(port, 2, timeout))
+            else:
+                rendezvous = dict(init_method=f"tcp://127.0.0.1:{port}")
+            dist.init_process_group(backend, **rendezvous, rank=rank, world_size=2, timeout=timeout)
+        initialize(ports[0])
         dist.barrier()
         if device == "cuda":
             torch.cuda.synchronize(target)
         for port in ports[1:]:
             start = time.monotonic()
             dist.destroy_process_group()
-            dist.init_process_group(
-                backend, init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2,
-                timeout=timedelta(seconds=timeout_s),
-            )
+            initialize(port)
             # Force lazy communicator initialization; process-group construction alone is insufficient for NCCL.
             dist.barrier()
             if device == "cuda":
@@ -165,11 +167,50 @@ def run_transfer_calibration(device: str, world_size: int = 2, *,
     return report
 
 
+def agent_calibration(request):
+    """One endpoint per agent. Read the result locally before returning it over the control pipe."""
+    rank, timeout = request["rank"], request["timeout"]
+    with tempfile.TemporaryDirectory(prefix="chameleon-p2p-") as directory:
+        process = mp.get_context("spawn").Process(target=_calibration_worker, args=(
+            rank, request["device"], request["backend"], request["stores"], directory,
+            request["sizes"], 1, request["iterations"], timeout))
+        process.start()
+        try:
+            wait_processes([process], time.monotonic()+timeout, "cross-node calibration")
+        finally:
+            worker, = terminate_processes([process])
+            close_processes([process])
+        record = json.loads(Path(directory,f"rank-{rank}.json").read_text(encoding="utf-8"))
+        return dict(worker=worker, record=record)
+
+
+def cross_node_calibration(launcher, device, sizes, world, *, iterations=3):
+    from concurrent.futures import ThreadPoolExecutor
+    _validate_sizes(sizes)
+    if len(launcher.agents) < 2:
+        raise ValueError("cross-node calibration requires two agents")
+    backend = "nccl" if device=="cuda" else "gloo"
+    stores = [launcher.store_spec(f"calibration-{i}") for i in range(2)]
+    def endpoint(rank):
+        return launcher.agents[rank].request(dict(command="calibrate", device=device, backend=backend,
+            rank=rank, sizes=sizes, iterations=iterations, stores=stores, timeout=launcher.timeout_s),
+            launcher.timeout_s+15)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(endpoint, (0,1)))
+    placement = {f"physical-{i:03}":node for i,(node,_) in enumerate(launcher.placement(world))}
+    report = dict(schema_version=2,device=device,backend=backend,world_size=2,tensor_bytes=list(sizes),
+                  iterations=iterations,bootstrap_rounds=1,records=[r["record"] for r in results],
+                  audit=dict(workers=[r["worker"] for r in results],worker_nodes=placement,
+                             agents=[a.host for a in launcher.agents[:2]]),error=None)
+    validate_calibration(report)
+    return report
+
+
 def validate_calibration(report: dict) -> None:
     from .profiler import validate_device_identity
     require_exact_fields(report, ("schema_version", "device", "backend", "world_size", "tensor_bytes", "iterations",
                                   "bootstrap_rounds", "records", "audit", "error"), "calibration")
-    if (type(report["schema_version"]) is not int or report["schema_version"] != 1
+    if (type(report["schema_version"]) is not int or report["schema_version"] not in (1,2)
             or type(report["world_size"]) is not int or report["world_size"] != 2
             or report["device"] not in ("cpu", "cuda")
             or report["backend"] != ("nccl" if report["device"] == "cuda" else "gloo")):
@@ -190,11 +231,18 @@ def validate_calibration(report: dict) -> None:
         _integer("rank", record["rank"], 0)
         _integer("pid", record["pid"])
         _integer("generation", record["generation"], 0)
-    if {r["rank"] for r in records} != {0, 1} or len({r["pid"] for r in records}) != 2:
+    remote = report["schema_version"] == 2
+    if {r["rank"] for r in records} != {0, 1} or not remote and len({r["pid"] for r in records}) != 2:
         raise ValueError("calibration requires records from two distinct real ranks")
     audit = report["audit"]
-    require_exact_fields(audit, ("port", "rendezvous_dir", "workers", "leaked_pids", "rendezvous_removed",
-                                 "port_listening", "port_reusable", "clean"), "calibration audit")
+    if remote:
+        require_exact_fields(audit, ("workers","worker_nodes","agents"), "cross-node audit")
+        if (len(audit["agents"]) != 2 or not {0,1} <= set(audit["worker_nodes"].values())
+                or report["device"]=="cuda" and len(set(audit["agents"]))!=2):
+            raise ValueError("invalid cross-node calibration placement")
+    else:
+        require_exact_fields(audit, ("port", "rendezvous_dir", "workers", "leaked_pids", "rendezvous_removed",
+                                     "port_listening", "port_reusable", "clean"), "calibration audit")
     if not isinstance(audit["workers"], list) or len(audit["workers"]) != 2:
         raise ValueError("invalid calibration worker audit")
     for worker in audit["workers"]:
@@ -202,7 +250,10 @@ def validate_calibration(report: dict) -> None:
         _integer("worker pid", worker["pid"])
         if worker["alive"] is not False or type(worker["exitcode"]) is not int or worker["exitcode"] != 0:
             raise ValueError("calibration workers must exit successfully")
-    if (report["error"] is not None or audit["clean"] is not True or audit["leaked_pids"]
+    if remote:
+        if report["error"] is not None or any(audit["workers"][r["rank"]]["pid"] != r["pid"] for r in records):
+            raise ValueError("cross-node calibration endpoint mismatch")
+    elif (report["error"] is not None or audit["clean"] is not True or audit["leaked_pids"]
             or not isinstance(audit["leaked_pids"], list)
             or audit["rendezvous_removed"] is not True or audit["port_listening"] is not False
             or audit["port_reusable"] is not True

@@ -435,7 +435,7 @@ def validate_device_identity(device):
 def validate_snapshot(payload: dict, expected_identity: dict) -> None:
     if payload.get("schema_version") == 4:
         require_exact_fields(payload, ("schema_version", "identity", "metrics", "stage_profiles", "steps", "calibrations"), "stage-composed profile")
-        if not payload["stage_profiles"] or len(payload["calibrations"]) != 1:
+        if not payload["stage_profiles"] or [c["schema_version"] for c in payload["calibrations"]] not in ([1],[1,2]):
             raise ValueError("stage-composed profile requires actual profiles and transfer calibration")
         if payload["identity"] != expected_identity:
             raise ValueError("stage-composed profile identity mismatch")
@@ -448,7 +448,7 @@ def validate_snapshot(payload: dict, expected_identity: dict) -> None:
                 raise ValueError("expected a measured stage profile")
             validate_snapshot(stage, stage["identity"])
         from .eval_profile import assemble
-        if payload != assemble(payload["stage_profiles"], payload["calibrations"][0]):
+        if payload != assemble(payload["stage_profiles"], payload["calibrations"]):
             raise ValueError("composed profile differs from its measured stages")
         return
     require_exact_fields(payload, ("schema_version", "identity", "ema_alpha", "metrics", "steps", "calibrations"), "profile")

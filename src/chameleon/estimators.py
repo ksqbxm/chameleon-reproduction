@@ -145,10 +145,13 @@ def estimate_stage_memory(layer_counts: tuple[int, ...], *, average_parameter_by
                           average_optimizer_bytes: float,
                           average_activation_bytes: float, extra_static_bytes: tuple[float, ...],
                           extra_activation_bytes: tuple[float, ...], capacities_bytes: tuple[int, ...],
-                          pipeline: int = 0, average_gradient_bytes: float | None = None) -> MemoryEstimate:
-    """Eq. 14 plus measured non-block costs. The paper's Npp-i factor is not capped by Nm."""
+                          pipeline: int = 0, average_gradient_bytes: float | None = None,
+                          micro_batches: int | None = None) -> MemoryEstimate:
+    """Eq. 14 plus endpoints, capped by the micro-batches assigned to this pipeline."""
     _integer("pipeline", pipeline, 0)
     pp = len(layer_counts)
+    if micro_batches is not None:
+        _integer("micro_batches", micro_batches)
     if not pp or any(len(values) != pp for values in
                      (extra_static_bytes, extra_activation_bytes, capacities_bytes)):
         raise ValueError("memory inputs must cover the same nonempty stages")
@@ -164,7 +167,7 @@ def estimate_stage_memory(layer_counts: tuple[int, ...], *, average_parameter_by
         _finite("extra activation bytes", extra_activation_bytes[stage])
         _integer("capacity bytes", capacities_bytes[stage], 0)
         static = count * (average_parameter_bytes + average_gradient_bytes + average_optimizer_bytes)
-        activation_slots = pp - stage
+        activation_slots = min(pp - stage, micro_batches if micro_batches is not None else pp)
         dynamic = activation_slots * count * average_activation_bytes
         extra = extra_static_bytes[stage] + activation_slots * extra_activation_bytes[stage]
         peak = static + dynamic + extra
@@ -241,7 +244,8 @@ class Estimator:
             "boundary": "computation estimate; excludes unmeasured communication, optimizer and control overhead",
         }, tuple(row for estimate in estimates for row in estimate.trace))
 
-    def memory(self, stage_modules, capacities_bytes: tuple[int, ...], *, pipeline: int = 0) -> MemoryEstimate:
+    def memory(self, stage_modules, capacities_bytes: tuple[int, ...], *, pipeline: int = 0,
+               micro_batches: int | None = None) -> MemoryEstimate:
         self._layout(stage_modules)
         step = self.profile["steps"][-1]
         memory = step["memory"]
@@ -264,7 +268,7 @@ class Estimator:
         estimate = estimate_stage_memory(tuple(sum(name in layers for name in stage) for stage in stage_modules),
                                         **averages, extra_static_bytes=extras_static,
                                         extra_activation_bytes=tuple(extras_activation),
-                                        capacities_bytes=capacities_bytes, pipeline=pipeline)
+                                        capacities_bytes=capacities_bytes, pipeline=pipeline, micro_batches=micro_batches)
         return MemoryEstimate(estimate.stages, dict(estimate.derivation, profile_step_id=step["step_id"],
                               source_kind=memory["kind"], measured_micro_batches=count,
                               extra_static_bytes=extras_static, extra_activation_bytes=tuple(extras_activation),

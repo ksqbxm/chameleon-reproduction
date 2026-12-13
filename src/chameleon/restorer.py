@@ -138,11 +138,19 @@ class Restorer:
         self._profile = deepcopy(profile)
         self._profile_hash = stable_hash(self._profile)
         self._transfer_times = {}
+        self._cross_times = {}
+        self._nodes = {}
         self._bootstrap_time = None
         for report in self._profile["calibrations"]:
-            transfers, self._bootstrap_time = calibration_times_s(report)
+            transfers, bootstrap = calibration_times_s(report)
+            target = self._transfer_times
+            if report["schema_version"] == 2:
+                self._nodes = report["audit"]["worker_nodes"]
+                target = self._cross_times
+            else:
+                self._bootstrap_time = bootstrap
             for size in report["tensor_bytes"]:
-                self._transfer_times[size] = max(transfers[0, 1, size], transfers[1, 0, size])
+                target[size] = max(transfers[0, 1, size], transfers[1, 0, size])
 
     @property
     def common_control_time_s(self):
@@ -199,7 +207,7 @@ class Restorer:
 
     def estimate_transition(self, manifest: MigrationManifest, *,
                             unoverlapped_search_time_s: float) -> TransitionEstimate:
-        """Measured two-rank costs as an explicit proxy; never extrapolate tensor sizes."""
+        """Use the measured curve for each physical link and the slowest edge in each round."""
         _finite("unoverlapped search time", unoverlapped_search_time_s)
         if manifest.plan.profile_hash != self._profile_hash:
             raise ValueError("manifest profile identity differs from transition profile")
@@ -209,21 +217,24 @@ class Restorer:
         for row in manifest.migration_rounds:
             times = []
             for action in row:
-                if action.tensor.nbytes not in self._transfer_times:
+                curve = self._transfer_times
+                if self._nodes and self._nodes[action.source.worker_id] != self._nodes[action.destination.worker_id]:
+                    curve = self._cross_times
+                if action.tensor.nbytes not in curve:
                     if self._profile["schema_version"] == 4:
                         # Piecewise linear interpolation; large messages use the measured chunk slope.
                         size = action.tensor.nbytes
-                        sizes = sorted(self._transfer_times)
+                        sizes = sorted(curve)
                         hi = next((s for s in sizes if s >= size), sizes[-1])
                         lo = max((s for s in sizes if s < hi), default=0)
                         if size > hi:
-                            times.append(self._transfer_times[hi] * size / hi)
+                            times.append(curve[hi] * size / hi)
                         else:
-                            base = self._transfer_times.get(lo, 0.)
-                            times.append(base + (self._transfer_times[hi]-base)*(size-lo)/(hi-lo))
+                            base = curve.get(lo, 0.)
+                            times.append(base + (curve[hi]-base)*(size-lo)/(hi-lo))
                         continue
                     raise MissingTransitionCalibrationError(f"missing P2P calibration for tensor size {action.tensor.nbytes}")
-                times.append(self._transfer_times[action.tensor.nbytes])
+                times.append(curve[action.tensor.nbytes])
             round_times.append(max(times))
         migration = sum(round_times)
         return TransitionEstimate(unoverlapped_search_time_s, migration, self._bootstrap_time, {
@@ -231,6 +242,7 @@ class Restorer:
             "search_source": "caller measured search that did not overlap training",
             "transfer_source": ("measured sizes with linear interpolation and largest-message bandwidth extrapolation" if self._profile["schema_version"] == 4 else "slower measured direction and endpoint mean, exact tensor size"),
             "common_control_source": "measured two-rank bootstrap; account equally for both policies",
-            "boundary": "two-rank homogeneous calibration proxy; target-scale bootstrap, edge bandwidth, "
+            "boundary": ("intra-node and cross-node two-rank proxies; " if self._nodes else "two-rank homogeneous calibration proxy; ") +
+                        "target-scale bootstrap, edge bandwidth, "
                         "ACK and module/optimizer reconstruction overhead require runtime measurement",
         }, manifest.manifest_id)

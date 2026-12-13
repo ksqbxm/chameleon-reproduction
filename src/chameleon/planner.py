@@ -206,14 +206,17 @@ class Planner:
                 batches = batch_distributions(self.global_micro_batches, lengths)
                 if not batches:
                     continue
-                options = []
-                for i, pp in enumerate(lengths):
-                    options.append(tuple((layout, self.estimator.memory(layout, (self.memory_capacity_bytes,) * pp, pipeline=i))
-                                         for layout in layer_layouts(order, self.estimator.layer_modules, pp)))
-                for splits in product(*options):
-                    layouts, memory = zip(*splits)
-                    memory_feasible = all(estimate.feasible for estimate in memory)
+                options = [layer_layouts(order, self.estimator.layer_modules, pp) for pp in lengths]
+                peaks = {}
+                for layouts in product(*options):
                     for batch in batches:
+                        keys = [(i,layout,batch[i]) for i,layout in enumerate(layouts)]
+                        for i,layout,n in keys:
+                            if (i,layout,n) not in peaks:
+                                peaks[i,layout,n] = self.estimator.memory(layout, (self.memory_capacity_bytes,) * len(layout),
+                                                                         pipeline=i, micro_batches=n)
+                        memory = tuple(peaks[key] for key in keys)
+                        memory_feasible = all(estimate.feasible for estimate in memory)
                         time = (self.estimator.dynamic_time(layouts, batch, global_micro_batches=self.global_micro_batches)
                                 if memory_feasible else None)
                         yield DynamicPlan(state.global_batch_size, state.generation, workers, profile_hash,
@@ -222,11 +225,14 @@ class Planner:
     def paper_best(self, state):
         """Section IV-A. Minimize each pipeline independently before taking the maximum."""
         from .partition_search import best_split
+        from .eval_config import layout_costs, partition
+        from .estimators import estimate_pipeline_time
         if state.global_batch_size != self.config.global_batch_size:
             raise ValueError("state must preserve the configured global batch size")
         order = tuple(self.estimator.profile["identity"]["module_order"])
         workers = tuple(sorted(state.workers, key=lambda w:w.worker_id))
         total, nm = len(workers), self.global_micro_batches
+        rows = layout_costs(self.config)
         cached, best = {}, None
         # Equation 14 uses the same averaged decoder costs at every stage. Check
         # each prefix before expanding its remainder choices, including endpoints.
@@ -248,9 +254,18 @@ class Planner:
                 def fits(i,count):
                     endpoints = (order[:1] if i==0 else ()) + (order[-2:] if i==pp-1 else ())
                     saved = sum(map(activation,endpoints)) + (activation("loss_and_runtime") if i==pp-1 else 0)
-                    peak = count*block_state + sum(map(static,endpoints)) + (pp-i)*(count*block_acts+saved)
+                    peak = count*block_state + sum(map(static,endpoints)) + min(pp-i,batch)*(count*block_acts+saved)
                     return peak <= self.memory_capacity_bytes
-                selected = best_split(order,len(blocks),pp,batch,durations,fits,best[0] if best else float("inf"))
+                limit = best[0] if best else float("inf")
+                selected = best_split(order,len(blocks),pp,batch,durations,fits,limit)
+                # Also try the initial minimax partition. Apply the same measured HBM filter.
+                _, stages = partition(rows,pp,batch)
+                layout = tuple(stages)
+                if self.estimator.memory(layout,(self.memory_capacity_bytes,)*pp,micro_batches=batch).feasible:
+                    f,b = self.estimator.stage_durations(layout)
+                    seconds = estimate_pipeline_time(f,b,batch).step_time_s
+                    if seconds < (selected[0] if selected else limit):
+                        selected = seconds,layout
                 cached[key] = selected
             return cached[key]
         total_state=sum(map(static,order))
@@ -270,28 +285,23 @@ class Planner:
             if dp>nm or not allowed:
                 continue
             for lengths in length_sets(total,dp,allowed[0]):
-                batch = [nm*n//total for n in lengths]
-                for i in range(nm-sum(batch)):
-                    batch[i%dp] += 1
-                batch = repair_zero_partitions(tuple(batch))
-                parts=[]
-                for pp, n in zip(lengths,batch):
-                    part=split(pp,n)
-                    if part is None:
-                        break
-                    parts.append(part)
-                if len(parts)!=dp:
-                    continue
-                time=max(p[0] for p in parts)
-                if best is None or time<best[0]:
-                    best=time,lengths,batch,parts
+                for batch in batch_distributions(nm,lengths):
+                    parts=[]
+                    for pp, n in zip(lengths,batch):
+                        part=split(pp,n)
+                        if part is None or best and part[0]>=best[0]:
+                            break
+                        parts.append(part)
+                    if len(parts)==dp:
+                        best=max(p[0] for p in parts),lengths,batch,parts
         if best is None:
             raise NoFeasibleDynamicPlanError(("no feasible Section IV-A split in supplied ranges",),None)
         _,lengths,batch,parts=best
         layouts=tuple(p[1] for p in parts)
         return DynamicPlan(state.global_batch_size,state.generation,workers,stable_hash(self.estimator.profile),
                            lengths,batch,layouts,self.estimator.dynamic_time(layouts,batch,global_micro_batches=nm),
-                           tuple(self.estimator.memory(layout,(self.memory_capacity_bytes,)*len(layout),pipeline=i)
+                           tuple(self.estimator.memory(layout,(self.memory_capacity_bytes,)*len(layout),pipeline=i,
+                                                       micro_batches=batch[i])
                                  for i,layout in enumerate(layouts)))
 
     def best_dynamic_plan(self, state: ClusterState) -> DynamicPlan:

@@ -157,22 +157,22 @@ def exhaustive_oracle(planner, survivors):
                         options.add(tuple(tuple(group) for group in groups))
                 layout_options.append(options)
             for layouts in product(*layout_options):
-                peaks = []
-                for layout in layouts:
-                    pipeline_peaks = []
-                    for stage, modules in enumerate(layout):
-                        count = sum(name in layers for name in modules)
-                        endpoints = [name for name in modules if name not in layers]
-                        static = count * layer_static + sum(2 * sizes[name]["parameter_bytes"] + sizes[name]["adamw_bytes"]
-                                                           for name in endpoints)
-                        activation = count * layer_activation + sum(max(metrics[f"modules.{name}.saved_activation_bytes"]["samples"])
-                                                                   for name in endpoints)
-                        if stage == len(layout) - 1:
-                            activation += max(metrics["modules.loss_and_runtime.saved_activation_bytes"]["samples"])
-                        pipeline_peaks.append(static + (len(layout) - stage) * activation)
-                    peaks.append(tuple(pipeline_peaks))
-                feasible = all(peak <= planner.memory_capacity_bytes for pipeline in peaks for peak in pipeline)
                 for batch in batches:
+                    peaks = []
+                    for layout, assigned in zip(layouts, batch):
+                        pipeline_peaks = []
+                        for stage, modules in enumerate(layout):
+                            count = sum(name in layers for name in modules)
+                            endpoints = [name for name in modules if name not in layers]
+                            static = count * layer_static + sum(2 * sizes[name]["parameter_bytes"] + sizes[name]["adamw_bytes"]
+                                                               for name in endpoints)
+                            activation = count * layer_activation + sum(max(metrics[f"modules.{name}.saved_activation_bytes"]["samples"])
+                                                                       for name in endpoints)
+                            if stage == len(layout) - 1:
+                                activation += max(metrics["modules.loss_and_runtime.saved_activation_bytes"]["samples"])
+                            pipeline_peaks.append(static + min(assigned, len(layout) - stage) * activation)
+                        peaks.append(tuple(pipeline_peaks))
+                    feasible = all(peak <= planner.memory_capacity_bytes for pipeline in peaks for peak in pipeline)
                     time = max(pipeline_event_oracle(layout, count, metrics) for layout, count in zip(layouts, batch)) if feasible else None
                     result[lengths, batch, layouts] = time, tuple(peaks)
     return result
@@ -340,16 +340,16 @@ def test_pipeline_memory_is_not_recomputed_for_other_pipeline_combinations(monke
     calls = []
     memory = planner.estimator.memory
 
-    def measured_memory(layout, capacities_bytes, *, pipeline=0):
-        calls.append((pipeline, layout))
-        return memory(layout, capacities_bytes, pipeline=pipeline)
+    def measured_memory(layout, capacities_bytes, *, pipeline=0, micro_batches=None):
+        calls.append((pipeline, layout, micro_batches))
+        return memory(layout, capacities_bytes, pipeline=pipeline, micro_batches=micro_batches)
 
     monkeypatch.setattr(planner.estimator, "memory", measured_memory)
     plans = list(planner.candidates(survivor_state(planner, 6)))
     assert len(plans) == 48  # 2^3 layer layouts times 6 distinct batch remainder distributions.
-    expected = {(i, layout) for plan in plans for i, layout in enumerate(plan.layouts)}
+    expected = {(i, layout, plan.pipeline_micro_batches[i]) for plan in plans for i, layout in enumerate(plan.layouts)}
     assert set(calls) == expected
-    assert len(calls) == len(expected) == 6
+    assert len(calls) == len(expected) == 18
 
 
 def test_planner_rejects_changed_global_batch():

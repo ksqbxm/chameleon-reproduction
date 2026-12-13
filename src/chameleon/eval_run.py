@@ -117,6 +117,15 @@ def select_in_window(center,state,profile,interval,commit_ns,record):
         record["decision_s"]=(time.monotonic_ns()-mark)/1e9
 
 
+def decision_center(rt,profile,budget,cache,failed,gbs):
+    d=rt.topology.dp_size
+    n=len(rt.state.workers)-failed
+    rd=tuple(i for i in (d-1,d,d+1) if 0<i<=min(n,gbs))
+    pp=range(1,min(n,rt.topology.config.num_layers+3)+1)
+    return DecisionCenter(rt.topology.config,expected_identity=profile["identity"],r_dp=rd,r_pp=pp,
+                          plan_cache=cache,memory_capacity_bytes=budget)
+
+
 def measure(rt, spec, D, profile, budget, root, result):
     start=time.monotonic_ns
     steps, records, cache = [],result["recoveries"],PlanCache()
@@ -129,6 +138,11 @@ def measure(rt, spec, D, profile, budget, root, result):
     windows = spec["contract"]["steady_window"] if atomic else None
     logs=root/"measurements"
     logs.mkdir(parents=True,exist_ok=True)
+    if profile.get("schema_version")==4 and len(rt.state.workers)>1:
+        mark=start()
+        center=decision_center(rt,profile,budget,cache,1,spec["gbs"])
+        scenarios=center.precompute_single_failures(rt.topology,profile)
+        result.update(precompute_s=(start()-mark)/1e9,precomputed_single_failures=scenarios)
     seq=0
     def emit(event, **data):
         nonlocal seq
@@ -192,12 +206,7 @@ def measure(rt, spec, D, profile, budget, root, result):
                     continue
                 rec["start_ns"]=now
                 failure=FailureEvent(tuple(w.worker_id for w,p in pairs),rt.state.generation,iteration)
-                d=rt.topology.dp_size
-                n=len(rt.state.workers)-len(pairs)
-                rd=tuple(i for i in (d-1,d,d+1) if 0<i<=min(n,spec["gbs"]))
-                pp=range(1,min(n,rt.topology.config.num_layers+3)+1)
-                center=DecisionCenter(rt.topology.config,expected_identity=profile["identity"],r_dp=rd,r_pp=pp,
-                                      plan_cache=cache,memory_capacity_bytes=budget)
+                center=decision_center(rt,profile,budget,cache,len(pairs),spec["gbs"])
                 pre=start()
                 try:
                     preview,inspected=rt.preview_recovery_state(failure)
@@ -205,10 +214,7 @@ def measure(rt, spec, D, profile, budget, root, result):
                 except MissingSurvivorSourceError:
                     preview=None
                 rec["preview_validation_s"]=(start()-pre)/1e9
-                pre=start()
-                if preview is not None:
-                    rec["precomputed"]=center.precompute_dynamic((preview,),profile,max_failures=len(pairs))
-                rec.update(precompute_s=(start()-pre)/1e9,precompute_in_pause=True,r_dp=rd,r_pp=list(pp))
+                rec["precompute_in_pause"]=False
                 if sys.platform.startswith("linux"):
                     import resource
                     rec["controller_process_peak_rss_bytes"]=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss*1024
@@ -238,6 +244,9 @@ def measure(rt, spec, D, profile, budget, root, result):
                 decision=select_in_window(center,state,profile,D,now,rec)
                 rec["candidates"]=[{k:r.get(k) for k in ("policy","plan_id","score","estimated_step_time_s",
                           "estimated_transition_time_s","selected","rejection_reasons")} for r in decision.derivation["candidates"]]
+                rec["candidate_cache_hits"]={r["policy"]: (r["derivation"].get("routing_cache_hit",False)
+                    if r["policy"]=="rerouting" else r["derivation"].get("dynamic_search_cache",{}).get("hit",False))
+                    for r in decision.derivation["candidates"]}
                 recovery=rt.recover(failure,decision)
                 rec["recovery_peak_allocated_bytes"]=max((r["peak_allocated_bytes"] for r in recovery["staged"] if "peak_allocated_bytes" in r),default=None)
                 rec["recovery_peak_reserved_bytes"]=max((r["peak_reserved_bytes"] for r in recovery["staged"] if "peak_reserved_bytes" in r),default=None)
@@ -327,7 +336,7 @@ def measure(rt, spec, D, profile, budget, root, result):
 
 
 def run(config_path, run_id, cache_dir, output, launcher, after_oom=None):
-    from .transfer_calibration import run_transfer_calibration
+    from .transfer_calibration import cross_node_calibration, run_transfer_calibration
     root=external(output)
     cfg=read(config_path)
     check_local(cfg)
@@ -375,8 +384,13 @@ def run(config_path, run_id, cache_dir, output, launcher, after_oom=None):
         budget=min(d["free"] for p in probes for d in p["devices"])
         phase="calibration"
         calibration_start=time.monotonic()
-        cal=run_transfer_calibration("cuda",tensor_bytes=(4,65536,1<<20,8<<20),external_output=True,
-                                     artifact_dir=str(root/"calibration"))
+        sizes=(4,65536,16<<20,256<<20,1<<30) if cfg.get("local_contract") else (4,65536,1<<20,8<<20)
+        cal=run_transfer_calibration("cuda",tensor_bytes=sizes,external_output=True,
+                                     artifact_dir=str(root/"calibration"),timeout_s=launcher.timeout_s)
+        if cfg.get("local_contract"):
+            remote=cross_node_calibration(launcher,"cuda",sizes,cfg["world_size"])
+            save(root/"calibration/transfer-calibration-cross-node.json",remote)
+            cal=[cal,remote]
         result["transfer_calibration_s"]=time.monotonic()-calibration_start
         group = layout_group(spec,evidence)
         result["layout_group"] = group

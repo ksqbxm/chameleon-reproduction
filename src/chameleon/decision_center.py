@@ -236,9 +236,23 @@ class DecisionCenter:
                             "reasons": lookup.reasons})
         return tuple(records)
 
-    def _rerouting(self, state, estimator, common_control, source_reasons):
+    def precompute_single_failures(self, topology, profile):
+        """Prepare every single-worker alternative before training, without looking at the fault trace."""
+        _, planner = self._planner(profile)
+        cluster = topology.state
+        workers = tuple(tuple(topology.ranks[r] for r in row) for row in topology.pipeline_ranks)
+        template = None
+        for worker in cluster.workers:
+            failure = FailureEvent((worker.worker_id,), cluster.generation, cluster.committed_global_step)
+            state = RecoveryState(cluster, failure, topology.layouts, workers, topology.pipeline_micro_batches, (), ())
+            lookup = self.plan_cache.search(planner, state, template=template)
+            template = lookup.plan
+            self.plan_cache.routing(planner, state, lambda: self._routing_estimates(state, planner.estimator))
+        return len(cluster.workers)
+
+    def _rerouting(self, state, planner, common_control, source_reasons):
         survivors = state.survivor_state
-        dp, layout = len(state.layouts), state.layouts[0]
+        estimator, layout = planner.estimator, state.layouts[0]
         profile_hash = stable_hash(estimator.profile)
         transition = TransitionEstimate(0., 0., common_control,
                                        {"source": "rerouting paper-model approximation of zero"}, None)
@@ -250,6 +264,32 @@ class DecisionCenter:
                 "profile": profile_hash}), "rerouting", survivors.global_batch_size, survivors.generation,
                 None, transition, common_control, (), None, derivation, source_reasons + (
                 "Eq.12/13 requires identical original layouts and equal integer micro-batches per pipeline",))
+        def build():
+            return self._routing_estimates(state, estimator)
+        if self.plan_cache is None:
+            estimates, hit = build(), False
+        else:
+            estimates, hit = self.plan_cache.routing(planner, state, build)
+        time, memory, routes, details = estimates
+        derivation.update(details, routing_cache_hit=hit)
+        local = {inventory.worker: set(inventory.tensors) for inventory in state.inventories}
+        ownership_reasons = []
+        for workers in state.pipeline_workers:
+            for stage, worker in enumerate(workers):
+                if worker in local:
+                    needed = {t for t in state.required if t.module_id in layout[stage]}
+                    if not needed <= local[worker]:
+                        ownership_reasons.append(f"rerouting peer {worker.worker_id} lacks complete stage {stage} parameter/AdamW state")
+        execution = ReroutingPlan(state, profile_hash, time, (memory,), tuple(routes))
+        return PolicyCandidate(execution.plan_id, "rerouting", survivors.global_batch_size, survivors.generation,
+                               time.step_time_s, transition, common_control, (memory,), execution, derivation,
+                               source_reasons + time.reasons + tuple(ownership_reasons))
+
+    def _routing_estimates(self, state, estimator):
+        from .rerouting import peak_activation_slots
+        survivors = state.survivor_state
+        dp, layout = len(state.layouts), state.layouts[0]
+        derivation = {}
         pp, nm = len(layout), state.pipeline_micro_batches[0]
         global_nm = sum(state.pipeline_micro_batches)
         forward, backward = estimator.stage_durations(layout)
@@ -277,37 +317,32 @@ class DecisionCenter:
                         continue
                     routes.append(StageTaskRoute(pipeline, stage, micro_batch, owner))
                     served_pipelines[owner].add(pipeline)
-        baseline = estimator.memory(layout, (self.memory_capacity_bytes,) * pp)
-        local = {inventory.worker: set(inventory.tensors) for inventory in state.inventories}
-        rows, memory_reasons, ownership_reasons = [], [], []
+        baseline = estimator.memory(layout, (self.memory_capacity_bytes,) * pp, micro_batches=nm)
+        peaks = peak_activation_slots(pp, state.pipeline_micro_batches, routes) if all(peers) else {}
+        rows, memory_reasons = [], []
         for pipeline, workers in enumerate(state.pipeline_workers):
             for stage, worker in enumerate(workers):
                 if worker not in alive:
                     continue
-                needed = {t for t in state.required if t.module_id in layout[stage]}
-                if not needed <= local[worker]:
-                    ownership_reasons.append(f"rerouting peer {worker.worker_id} lacks complete stage {stage} parameter/AdamW state")
-                served = tuple(sorted(served_pipelines[worker]))
                 base = baseline.stages[stage]
-                static = base["static_layer_bytes"] + baseline.derivation["extra_static_bytes"][stage]
-                activation = (base["dynamic_layer_bytes"]
-                              + base["activation_slots"] * baseline.derivation["extra_activation_bytes"][stage])
-                peak = static + len(served) * activation
+                factors = baseline.derivation
+                static = base["static_layer_bytes"] + factors["extra_static_bytes"][stage]
+                slots = peaks.get(worker, base["activation_slots"])
+                dynamic = slots * base["layer_count"] * factors["average_activation_bytes"]
+                extra = factors["extra_static_bytes"][stage] + slots * factors["extra_activation_bytes"][stage]
+                peak = base["static_layer_bytes"] + dynamic + extra
                 _finite("rerouting peak bytes", peak)
                 reason = (f"rerouting worker {worker.worker_id}: estimated {peak:g} bytes > "
                           f"capacity {self.memory_capacity_bytes} bytes") if peak > self.memory_capacity_bytes else None
                 if reason:
                     memory_reasons.append(reason)
-                rows.append(dict(base, pipeline=pipeline, worker_id=worker.worker_id, served_pipelines=served,
-                                 static_bytes=static, activation_bytes_per_stream=activation,
-                                 activation_streams=len(served), peak_bytes=peak, oom_reason=reason))
+                rows.append(dict(base, pipeline=pipeline, worker_id=worker.worker_id,
+                                 served_pipelines=tuple(sorted(served_pipelines[worker])),
+                                 static_bytes=static, activation_slots=slots, dynamic_layer_bytes=dynamic,
+                                 extra_bytes=extra, peak_bytes=peak, oom_reason=reason))
         memory = MemoryEstimate(tuple(rows), {"equation": 14, "baseline": baseline.derivation,
-            "boundary": "conservative per-logical-pipeline activation slots; parameters/AdamW retained once per owner"},
-            tuple(memory_reasons))
-        execution = ReroutingPlan(state, profile_hash, time, (memory,), tuple(routes))
-        return PolicyCandidate(execution.plan_id, "rerouting", survivors.global_batch_size, survivors.generation,
-                               time.step_time_s, transition, common_control, (memory,), execution, derivation,
-                               source_reasons + time.reasons + tuple(ownership_reasons))
+            "boundary": "peak live 1F1B graphs per worker, one copy of static state"}, tuple(memory_reasons))
+        return time, memory, tuple(routes), derivation
 
     def evaluate_candidates(self, state: RecoveryState, profile: dict) -> tuple[PolicyCandidate, PolicyCandidate]:
         """Evaluate rerouting and Algorithm 1's best dynamic plan independently of D."""
@@ -331,7 +366,7 @@ class DecisionCenter:
         except MissingSurvivorSourceError as error:
             source_reasons = (str(error),)
         common = restorer.common_control_time_s
-        rerouting = self._rerouting(state, estimator, common, source_reasons)
+        rerouting = self._rerouting(state, planner, common, source_reasons)
         if self.plan_cache is None:
             start = perf_counter()
             try:

@@ -10,13 +10,17 @@ from .schedule import build_1f1b_schedule
 
 def execution_rounds(topology):
     """Ready operations run together, with at most one computation per physical rank."""
-    remaining = [op for p, count in enumerate(topology.pipeline_micro_batches)
-                 for queue in build_1f1b_schedule(topology.pp_size, count, pipeline=p) for op in queue]
+    return route_rounds(topology.pp_size, topology.pipeline_micro_batches, topology.task_rank)
+
+
+def route_rounds(pp, batches, task_rank):
+    remaining = [op for p, count in enumerate(batches)
+                 for queue in build_1f1b_schedule(pp, count, pipeline=p) for op in queue]
     completed, rounds = set(), []
     while remaining:
         selected, busy = [], set()
         for op in sorted(remaining, key=lambda item: item.key):
-            rank = topology.task_rank(op.pipeline, op.stage, op.micro_batch)
+            rank = task_rank(op.pipeline, op.stage, op.micro_batch)
             if rank not in busy and set(op.dependencies) <= completed:
                 selected.append(op)
                 busy.add(rank)
@@ -26,6 +30,18 @@ def execution_rounds(topology):
         remaining = [op for op in remaining if op.key not in completed]
         rounds.append(tuple(selected))
     return tuple(rounds)
+
+
+def peak_activation_slots(pp, batches, routes):
+    """A forward retains one graph on its assigned worker until the matching backward."""
+    owners = {(r.pipeline,r.stage,r.micro_batch):r.worker for r in routes}
+    current, peak = Counter(), Counter()
+    for ops in route_rounds(pp, batches, lambda *key: owners[key]):
+        for op in ops:
+            worker = owners[op.pipeline,op.stage,op.micro_batch]
+            current[worker] += 1 if op.kind == "forward" else -1
+            peak[worker] = max(peak[worker], current[worker])
+    return peak
 
 
 def _task_fields(topology, batches, pipeline, stage, mb):

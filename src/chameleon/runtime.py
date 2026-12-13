@@ -696,7 +696,8 @@ def _runtime_worker(topology, rank, device_kind, backend, dtype_name, store_spec
                 dist.init_process_group(backend, store=_make_store(store_path, len(target.ranks), timeout),
                                         rank=new_identity.rank, world_size=len(target.ranks), timeout=timeout,
                                         device_id=eager_device_id)
-                dist.barrier()
+                # Dense survivor ranks no longer identify the physical card on HIP.
+                dist.barrier(device_ids=[index] if device.type == "cuda" else None)
                 _write_reply(connection, directory, old_rank, "joined", old_identity,
                              step_id=committed.committed_global_step, pid=os.getpid(),
                              comm_abort_s=init_start-abort_start, comm_init_s=time.monotonic()-init_start,

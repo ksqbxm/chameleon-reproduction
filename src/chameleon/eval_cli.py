@@ -110,6 +110,8 @@ def main(argv):
     run.add_argument("--dry-run",action="store_true")
     debug=run.add_mutually_exclusive_group()
     debug.add_argument("--debug-validate-state",action="store_true",help="untimed recovery hash validation only")
+    debug.add_argument("--debug-force-rerouting",type=Path,metavar="FORMAL_MEASUREMENTS",
+                       help="diagnostic only, after a formal 32g single_gpu dynamic selection")
     for cmd in (conf,exp,run):
         cmd.add_argument("--output-dir",required=True,type=Path)
     report=commands.add_parser("eval-report")
@@ -159,7 +161,8 @@ def main(argv):
              port=cluster["controller_port"],timeout_s=cluster["timeout_s"],artifact_dir=str(out/"control"))
         try:
             launcher.start()
-            result=run(args.config,args.run_id,args.cache_dir,out,launcher,args.after_recovery_oom,debug_validate_state=args.debug_validate_state)
+            result=run(args.config,args.run_id,args.cache_dir,out,launcher,args.after_recovery_oom,
+                       debug_validate_state=args.debug_validate_state,debug_force_rerouting=args.debug_force_rerouting)
         finally:
             launcher.close()
         print(json.dumps({"status":result["status"],"output":str(out)}))

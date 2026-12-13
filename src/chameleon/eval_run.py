@@ -17,7 +17,7 @@ from .eval_config import (ATOMIC, candidates, check_local, check_reference_evide
                           layout_costs, layout_group, validate_spec, workload_contract)
 from .eval_data import KEYS, arrays, check_shared_inputs, effective_count, external, read, save
 from .eval_profile import compose
-from .eval_record import measurement_header, survivor_policy
+from .eval_record import measurement_header, needs_rerouting_diagnostic, survivor_policy
 from .plan_cache import PlanCache
 from .process_control import write_json_atomic
 from .qwen import QwenConfig
@@ -108,7 +108,24 @@ def select_in_window(center,state,profile,interval,commit_ns,record):
     elapsed=(time.monotonic_ns()-commit_ns)/1e9 if commit_ns is not None else 0.
     record.update(interval_s=interval,elapsed_before_decision_s=elapsed,remaining_interval_s=interval-elapsed)
     try:
-        return center.select_candidates(candidates,interval,elapsed_s=elapsed)
+        decision=center.select_candidates(candidates,interval,elapsed_s=elapsed)
+        rows=decision.derivation["candidates"]
+        record["candidates"]=[dict({k:r.get(k) for k in ("policy","plan_id","score","estimated_step_time_s",
+            "estimated_transition_time_s","selected","feasible","rejection_reasons")},
+            estimated_peak_bytes=max((stage["peak_bytes"] for mem in r["memory"] for stage in mem["stages"]),
+                                     default=None)) for r in rows]
+        record["candidate_cache_hits"]={r["policy"]: (r["derivation"].get("routing_cache_hit",False)
+            if r["policy"]=="rerouting" else r["derivation"].get("dynamic_search_cache",{}).get("hit",False))
+            for r in rows}
+        scores=[r["score"] for r in rows if r["score"] is not None]
+        reason=("only usable candidate" if len(scores)==1 else
+                decision.derivation["tie_break"] if scores.count(max(scores))>1 else "highest Equation 8 score")
+        record.update(selector_policy=decision.plan.policy,selection_reason=reason)
+        if record.get("diagnostic")=="force_rerouting":
+            route,=(c for c in candidates if c.policy=="rerouting")
+            decision=center.select_candidates((route,),interval,elapsed_s=elapsed)
+            record["execution_reason"]="forced diagnostic, selected flags describe the unmodified selector"
+        return decision
     except NoUsablePolicyError as error:
         record["rejected_candidates"]=[{k:r.get(k) for k in ("policy","score","rejection_reasons")}
                                        for r in error.derivation["candidates"]]
@@ -210,6 +227,8 @@ def measure(rt, spec, D, profile, budget, root, result):
                 event=events[iteration]
                 pairs=[(w,rt.processes[w.rank]) for w in rt.state.workers if physical[w.worker_id] in event["kill_ranks"]]
                 rec=dict(event_id=event["event_id"],iteration=iteration,failed_ranks=event["kill_ranks"])
+                if result.get("diagnostic"):
+                    rec["diagnostic"]=result["diagnostic"]
                 records.append(rec)
                 stage+=1
                 if not pairs:
@@ -249,11 +268,7 @@ def measure(rt, spec, D, profile, budget, root, result):
                 if validate and preview!=state:
                     raise RuntimeError("live survivor inventory disagrees with preview")
                 decision=select_in_window(center,state,profile,D,kill_start,rec)
-                rec["candidates"]=[{k:r.get(k) for k in ("policy","plan_id","score","estimated_step_time_s",
-                          "estimated_transition_time_s","selected","rejection_reasons")} for r in decision.derivation["candidates"]]
-                rec["candidate_cache_hits"]={r["policy"]: (r["derivation"].get("routing_cache_hit",False)
-                    if r["policy"]=="rerouting" else r["derivation"].get("dynamic_search_cache",{}).get("hit",False))
-                    for r in decision.derivation["candidates"]}
+                rec["policy"]=decision.plan.policy
                 recovery=rt.recover(failure,decision)
                 if not validate:
                     rec["recovery_return_s"]=(start()-kill_start)/1e9
@@ -261,7 +276,7 @@ def measure(rt, spec, D, profile, budget, root, result):
                     rec["validated_survivors"]=len(recovery["source_hashes"])
                 rec["recovery_peak_allocated_bytes"]=max((r["peak_allocated_bytes"] for r in recovery["staged"] if "peak_allocated_bytes" in r),default=None)
                 rec["recovery_peak_reserved_bytes"]=max((r["peak_reserved_bytes"] for r in recovery["staged"] if "peak_reserved_bytes" in r),default=None)
-                rec.update(policy=decision.plan.policy,source_map=recovery["state_sources"],layout=recovery["actual_topology"],
+                rec.update(source_map=recovery["state_sources"],layout=recovery["actual_topology"],
                            cache=cache.stats,active_ranks=[physical[w.worker_id] for w in rt.state.workers],
                            **{k:v for k,v in recovery.items() if k.startswith("actual_") and k.endswith("_s")})
                 emit("recovery_return",event_id=event["event_id"])
@@ -352,7 +367,8 @@ def measure(rt, spec, D, profile, budget, root, result):
         result["status"]="ok" if spec["mode"]=="smoke" or complete else "incomplete"
 
 
-def run(config_path, run_id, cache_dir, output, launcher, after_oom=None, *, debug_validate_state=False):
+def run(config_path, run_id, cache_dir, output, launcher, after_oom=None, *,
+        debug_validate_state=False, debug_force_rerouting=None):
     from .transfer_calibration import cross_node_calibration, run_transfer_calibration
     root=external(output)
     cfg=read(config_path)
@@ -364,17 +380,32 @@ def run(config_path, run_id, cache_dir, output, launcher, after_oom=None, *, deb
     validate_spec(spec)
     if stable_hash(spec)!=row["reference_hash"] or row["D"] not in intervals(spec):
         raise ValueError("reference spec or interval changed")
+    forced=debug_force_rerouting is not None
+    if forced != (row.get("diagnostic")=="force_rerouting") or forced and debug_validate_state:
+        raise ValueError("forced rerouting requires its own diagnostic configuration and switch")
+    if forced:
+        formal=read(debug_force_rerouting)
+        if (not cfg.get("local_contract") or formal["run_id"]!=run_id
+                or not needs_rerouting_diagnostic(formal,spec)):
+            raise ValueError("rerouting diagnostic requires a formal dynamic selection")
     # The launcher rendezvous may already exist; exclusive manifest creation owns the run.
     root.mkdir(parents=True,exist_ok=True)
     with (root/"manifest.json").open("x",encoding="utf-8") as f:
         json.dump(dict(run_id=run_id,reference=row),f)
     result=measurement_header(spec,row,root)
+    if forced:
+        result["formal_measurement"]=str(debug_force_rerouting)
     if debug_validate_state:
         result.update(diagnostic="validate_state",kind="diagnostic")
     attempts=[]
     phase="preflight"
     try:
         c,evidence,cache_hash=load_workload(spec,Path(cache_dir).resolve())
+        if cfg.get("cache_manifest_sha256",cache_hash)!=cache_hash:
+            raise ValueError("shared sample manifest changed after handoff preflight")
+        if forced and (formal["model"]["cache_digest"]!=c.cache_digest or
+                       {p["cache_manifest_sha256"] for p in formal["environment"]}!={cache_hash}):
+            raise ValueError("diagnostic and formal cache identities differ")
         if launcher is None:
             raise ValueError("formal runs require the per-node DCU launcher")
         with ThreadPoolExecutor(max_workers=len(launcher.agents)) as pool:

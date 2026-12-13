@@ -17,6 +17,8 @@ from chameleon.eval_record import WORLD_SIZES, applicable_intervals, projection_
 
 def pair_ettr(paths):
     measured = [(Path(path), read(path)) for path in paths]
+    if any(m.get("diagnostic") or m.get("kind") == "diagnostic" for _,m in measured):
+        raise ValueError("diagnostic runs cannot enter ETTR comparisons")
     ref = next(((p,m) for p,m in measured if m["case_id"] == "no_fault" and m["status"] == "ok"), None)
     if ref is None:
         return

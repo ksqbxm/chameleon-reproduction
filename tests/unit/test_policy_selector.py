@@ -186,3 +186,22 @@ def test_measured_pause_can_change_policy_or_exhaust_the_window(monkeypatch):
         select_in_window(center,None,None,25.,0,record)
     assert record["remaining_interval_s"]==0 and len(record["rejected_candidates"])==2
     assert "aborted" not in record
+
+
+def test_rerouting_override_preserves_formal_scores_and_memory_filter(monkeypatch):
+    from chameleon.decision_center import DecisionCenter
+    from chameleon.eval_run import select_in_window
+    center=object.__new__(DecisionCenter)
+    peak=MemoryEstimate(({"peak_bytes":42},),{},())
+    policies=(candidate("rerouting",2.,0.,memory=(peak,)),candidate("dynamic",1.,10.))
+    center.evaluate_candidates=lambda *_:policies
+    monkeypatch.setattr("chameleon.eval_run.time.monotonic_ns",lambda:0)
+    formal,debug={},dict(diagnostic="force_rerouting")
+    assert select_in_window(center,None,None,40.,0,formal).plan.policy=="dynamic"
+    assert select_in_window(center,None,None,40.,0,debug).plan.policy=="rerouting"
+    assert formal["candidates"]==debug["candidates"]
+    assert formal["candidates"][0]["estimated_peak_bytes"]==42
+    assert formal["selection_reason"]=="highest Equation 8 score"
+    policies=(replace(policies[0],reasons=("OOM",)),policies[1])
+    with pytest.raises(NoUsablePolicyError):
+        select_in_window(center,None,None,40.,0,debug)

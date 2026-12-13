@@ -94,8 +94,8 @@ def _profile_qwen(tmp_path, device, dp, train_iters):
     return c, layout, profile
 
 
-@pytest.mark.parametrize("validate", [False, True])
-def test_atomic_single_failure_before_step_three(tmp_path, validate):
+@pytest.mark.parametrize("diagnostic", [None, "validate_state", "force_rerouting"])
+def test_atomic_single_failure_before_step_three(tmp_path, diagnostic):
     from chameleon.eval_run import measure, runtime
 
     c, layout, profile = _profile_qwen(tmp_path, "cpu", dp=2, train_iters=7)
@@ -104,8 +104,8 @@ def test_atomic_single_failure_before_step_three(tmp_path, validate):
                 contract=dict(steady_window=[[], [5, 6, 7]], seq_length=c.sequence_length))
     result = dict(run_id="cpu-single_gpu", status="incomplete", issues=[], recoveries=[],
                   evidence_identity={"sample_anchors": {}})
-    if validate:
-        result.update(kind="diagnostic",diagnostic="validate_state")
+    if diagnostic:
+        result.update(kind="diagnostic",diagnostic=diagnostic)
     rt = runtime(c, layout, tmp_path/"actual", "cpu", None)
     measure(rt, spec, 1800, profile, 10**9, tmp_path, result)
     assert result["status"] == "ok" and rt.audit["clean"]
@@ -113,7 +113,10 @@ def test_atomic_single_failure_before_step_three(tmp_path, validate):
     assert result["precomputed_single_failures"] == 4 and result["precompute_s"] > 0
     rec, = result["recoveries"]
     assert rec["candidate_cache_hits"] == {"rerouting": True, "dynamic": True}
-    if validate:
+    assert {c["policy"] for c in rec["candidates"]} == {"dynamic","rerouting"}
+    if diagnostic == "force_rerouting":
+        assert rec["policy"] == "rerouting" and rec["state_transfer_s"] == 0
+    if diagnostic == "validate_state":
         assert rec["validated_survivors"] == 3 and all(t["hashes"] for t in recovery["targets"])
         assert not any(k.endswith("_s") for k in rec)
     else:

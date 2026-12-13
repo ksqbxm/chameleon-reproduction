@@ -392,12 +392,12 @@ def _guarded_recovery_worker(*args, fault="normal"):
     if fault in ("transfer_error", "source_mutation"):
         transfer = recovery.transfer_state
         def guarded_transfer(manifest, identity, new_ranks, structure, model_value, optimizer_value,
-                             device, committed_step):
+                             device, committed_step, *, debug):
             if fault == "source_mutation":
                 parameter = next(model_value.parameters())
                 optimizer_value.state[parameter]["exp_avg"].add_(1)
             result = transfer(manifest, identity, new_ranks, structure, model_value, optimizer_value,
-                              device, committed_step)
+                              device, committed_step, debug=debug)
             if fault == "transfer_error":
                 raise RuntimeError("injected state transfer failure")
             return result

@@ -36,8 +36,32 @@ def survivor_policy(spec, recoveries):
     return {"rule": "all_survivors"}
 
 
+def needs_rerouting_diagnostic(formal, spec):
+    """Require an actual decision. A later migration OOM must not hide the selected policy."""
+    if (formal.get("diagnostic") or formal.get("kind") != "atomic" or formal.get("status") not in ("ok","failed","oom")
+            or formal.get("method") != "chameleon" or spec["world_size"] != 32
+            or spec["case_id"] != "single_gpu" or spec["model_name"] != "8b"
+            or any(formal.get(k) != spec[k] for k in ("world_size","model_name","case_id","contract","workload_id"))
+            or len(formal.get("recoveries",[])) != 1
+            or formal["progress_highwater"] < spec["faults"][0]["iteration"]):
+        raise ValueError("expected a formal 32g 8B single_gpu decision")
+    if formal["status"]=="ok":
+        survivor_policy(spec, formal["recoveries"])
+        if (formal["progress_highwater"] != spec["train_iters"]
+                or [s["window_iterations"] for s in formal["stages"]] != spec["contract"]["steady_window"]):
+            raise ValueError("incomplete formal progress or windows")
+    rec, = formal["recoveries"]
+    if (rec["iteration"] != spec["faults"][0]["iteration"] or rec.get("policy") not in ("rerouting", "dynamic")
+            or rec["failed_ranks"] != spec["faults"][0]["kill_ranks"]
+            or [r["policy"] for r in rec.get("candidates",[]) if r["selected"]] != [rec["policy"]]):
+        raise ValueError("missing or inconsistent formal policy selection")
+    return rec["policy"] == "dynamic"
+
+
 def projection_record(spec, row, measured, path):
     """Verify fresh output or derive a projection copy from a pinned historical run."""
+    if measured.get("diagnostic") or measured.get("kind") == "diagnostic":
+        raise ValueError("diagnostic runs cannot enter a comparison")
     if measured["run_id"] != row["run_id"]:
         raise ValueError("measurement run_id differs from the matrix")
     expected = applicable_intervals(spec, row["D"])
@@ -97,6 +121,8 @@ def measurement_header(spec, row, root):
                       config_id=hashlib.sha256(run_id.encode()).hexdigest(),
                       fault_steps=[e["inject_step"] for e in spec["faults"]],
                       lifecycle=dict(init_s=None, teardown_s=None, source=None), evidence_identity=None)
+    if row.get("diagnostic"):
+        record.update(kind="diagnostic", diagnostic=row["diagnostic"])
     return record
 
 

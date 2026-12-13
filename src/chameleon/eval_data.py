@@ -1,6 +1,5 @@
 """Export the reference GPTDataset in its native environment and read immutable rows."""
 import hashlib
-import json
 import os
 import sys
 import tempfile
@@ -13,25 +12,7 @@ import torch
 from torch.nn import functional as F
 
 
-from .eval_io import external, file_hash, read, save
-
-
-KEYS = ("tokens", "labels", "loss_mask", "position_ids")
-
-
-def verify_cache(root):
-    manifest = (root / "cache.json").read_bytes()
-    info = json.loads(manifest)
-    hashes = info["files"]
-    shared = info.get("reference_contract", {}).get("measurement_semantics") == "atomic256"
-    for key in (*KEYS, "sample_ids") if shared else KEYS:
-        if file_hash(root / (key + ".npy")) != hashes[key]:
-            raise ValueError(f"{key} cache file hash mismatch on {root}")
-    if shared:
-        for name in ("samples.json", "effective.json"):
-            if file_hash(root / name) != info["metadata_sha256"][name]:
-                raise ValueError(f"{name} cache file hash mismatch on {root}")
-    return hashlib.sha256(manifest).hexdigest()
+from .eval_io import KEYS, external, file_hash, read, save, verify_cache
 
 
 def check_shared_inputs(root, spec, cache):

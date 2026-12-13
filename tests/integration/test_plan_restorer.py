@@ -58,12 +58,21 @@ def combination():
     return planner, sources, dynamic, restorer
 
 
-def bound_calibration(combination, sizes):
+def bound_calibration(combination, sizes, nodes=None):
     from chameleon.estimators import Estimator
     from chameleon.planner import Planner
 
     original, sources, _, _ = combination
     profile = calibrated_profile(original.estimator.profile, sizes)
+    if nodes:
+        remote = deepcopy(profile["calibrations"][0])
+        remote.update(schema_version=2, audit=dict(workers=remote["audit"]["workers"],
+                      worker_nodes=nodes, agents=["first","second"]))
+        for record in remote["records"]:
+            for transfer in record["transfers"]:
+                transfer["execution_time_s"] += 10.
+                transfer["wall_time_s"] += 10.
+        profile["calibrations"].append(remote)
     estimator = Estimator(profile, expected_identity=profile["identity"], layer_modules=original.estimator.layer_modules)
     planner = Planner(estimator, config=original.config, r_dp=original.r_dp, r_pp=original.r_pp,
                       memory_capacity_bytes=original.memory_capacity_bytes)
@@ -211,6 +220,18 @@ def test_calibrated_transition_matches_independent_round_oracle(combination):
     for invalid in (-1., float("nan"), float("inf"), True):
         with pytest.raises(ValueError):
             restorer.estimate_transition(manifest, unoverlapped_search_time_s=invalid)
+
+
+def test_transition_selects_physical_node_curve_for_each_transfer(combination):
+    sources=combination[1]
+    nodes={w.worker_id:int(i==0) for i,w in enumerate(sources.state.workers)}
+    restorer, manifest, _=bound_calibration(combination,sorted({t.nbytes for t in sources.required}), nodes)
+    estimate=restorer.estimate_transition(manifest, unoverlapped_search_time_s=0.)
+    def seconds(a):
+        remote = nodes[a.source.worker_id] != nodes[a.destination.worker_id]
+        return a.tensor.nbytes/100 + 2.5 + 10.*remote
+    assert any(nodes[a.source.worker_id] != nodes[a.destination.worker_id] for a in manifest.actions)
+    assert estimate.migration_time_s == pytest.approx(sum(max(map(seconds,row)) for row in manifest.migration_rounds))
 
 
 def test_transition_refuses_uncalibrated_tensor_size(combination):

@@ -26,6 +26,8 @@ def make_batch(sample_ids: Iterable[int], config: ModelConfig, *,
                device: str = "cpu") -> SampleBatch:
     if getattr(config, "family", None) == "qwen3":
         from .eval_data import cache_batch
+        if getattr(config, "sample_cycle", 0):
+            sample_ids = tuple(i % config.sample_cycle for i in sample_ids)
         return cache_batch(config.cache, tuple(sample_ids), device)
     ids = tuple(sample_ids)
     if not ids:

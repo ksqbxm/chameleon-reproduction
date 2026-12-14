@@ -1,7 +1,7 @@
 """Candidate evaluation and Equation 8 selection, without runtime recovery."""
 
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from time import perf_counter
 
 from .contracts import (
@@ -196,11 +196,14 @@ class NoUsablePolicyError(RuntimeError):
 
 class DecisionCenter:
     def __init__(self, config: ModelConfig, *, expected_identity: dict, r_dp, r_pp,
-                 memory_capacity_bytes: int, plan_cache: PlanCache | None = None):
+                 memory_capacity_bytes: int, plan_cache: PlanCache | None = None,
+                 transient_capacity_bytes: int = int(62.98 * 2**30)):
         self.config = config
         self.expected_identity = deepcopy(expected_identity)
         self.r_dp, self.r_pp = tuple(r_dp), tuple(r_pp)
         self.memory_capacity_bytes = memory_capacity_bytes
+        _integer("transient_capacity_bytes", transient_capacity_bytes)
+        self.transient_capacity_bytes = transient_capacity_bytes
         if plan_cache is not None and not isinstance(plan_cache, PlanCache):
             raise ValueError("plan_cache must be a PlanCache")
         self.plan_cache = plan_cache
@@ -247,7 +250,8 @@ class DecisionCenter:
             state = RecoveryState(cluster, failure, topology.layouts, workers, topology.pipeline_micro_batches, (), ())
             lookup = self.plan_cache.search(planner, state, template=template)
             template = lookup.plan
-            self.plan_cache.routing(planner, state, lambda: self._routing_estimates(state, planner.estimator))
+            self.plan_cache.routing(planner, state, lambda: self._routing_input(state, planner.estimator)
+                                    if planner.chain else self._routing_estimates(state, planner.estimator))
         return len(cluster.workers)
 
     def _rerouting(self, state, planner, common_control, source_reasons):
@@ -259,21 +263,41 @@ class DecisionCenter:
         derivation = {"policy_transition_source": "rerouting paper-model approximation of zero",
                       "common_control_source": "measured bootstrap proxy" if common_control is not None else "unmeasured",
                       "original_layouts": state.layouts, "original_micro_batches": state.pipeline_micro_batches}
-        if any(other != layout for other in state.layouts) or len(set(state.pipeline_micro_batches)) != 1:
+        blocked = []
+        if any(other != layout for other in state.layouts):
+            blocked.append("Eq.12/13: pipeline layouts differ")
+        if len(set(state.pipeline_micro_batches)) != 1:
+            blocked.append("Eq.12/13: unequal micro-batches per pipeline")
+        if planner.chain:
+            alive = set(survivors.workers)
+            stages = [(modules, worker) for groups, workers in zip(state.layouts, state.pipeline_workers)
+                      for modules, worker in zip(groups, workers)]
+            healthy = {modules for modules, worker in stages if worker in alive}
+            for modules, worker in stages:
+                if worker not in alive and modules not in healthy:
+                    blocked.append(f"no healthy stage peer for {modules}")
+        if blocked:
             return PolicyCandidate("rerouting-unavailable-" + stable_hash({"recovery": state.recovery_id,
                 "profile": profile_hash}), "rerouting", survivors.global_batch_size, survivors.generation,
-                None, transition, common_control, (), None, derivation, source_reasons + (
-                "Eq.12/13 requires identical original layouts and equal integer micro-batches per pipeline",))
+                None, transition, common_control, (), None, derivation, source_reasons + tuple(blocked))
         def build():
-            return self._routing_estimates(state, estimator)
+            return self._routing_input(state, estimator) if planner.chain else self._routing_estimates(state, estimator)
         if self.plan_cache is None:
             estimates, hit = build(), False
         else:
             estimates, hit = self.plan_cache.routing(planner, state, build)
+        if planner.chain:
+            estimates = self._routing_estimates(state, estimator, estimates)
         time, memory, routes, details = estimates
         derivation.update(details, routing_cache_hit=hit)
         local = {inventory.worker: set(inventory.tensors) for inventory in state.inventories}
         ownership_reasons = []
+        if planner.chain:
+            # No state movement in rerouting. Only the activation schedule changes.
+            peak = max(row["peak_bytes"] for row in memory.stages)
+            derivation["estimated_transient_peak_bytes"] = peak
+            if peak > self.transient_capacity_bytes:
+                ownership_reasons.append("rerouting exceeds transient capacity")
         for workers in state.pipeline_workers:
             for stage, worker in enumerate(workers):
                 if worker in local:
@@ -285,8 +309,8 @@ class DecisionCenter:
                                time.step_time_s, transition, common_control, (memory,), execution, derivation,
                                source_reasons + time.reasons + tuple(ownership_reasons))
 
-    def _routing_estimates(self, state, estimator):
-        from .rerouting import peak_activation_slots
+    def _routing_input(self, state, estimator):
+        """Compact peer recipe. Do not cache 256 copies of 32 x 1024 task objects."""
         survivors = state.survivor_state
         dp, layout = len(state.layouts), state.layouts[0]
         derivation = {}
@@ -303,6 +327,14 @@ class DecisionCenter:
         time = estimate_rerouting_time(global_micro_batches=global_nm, dp_size=dp,
                                       failures_per_stage=failures, forward_s=max(forward), backward_s=max(backward))
         derivation["time"] = time.derivation
+        baseline = estimator.memory(layout, (self.memory_capacity_bytes,) * pp, micro_batches=nm)
+        return time, peers, baseline, derivation
+
+    def _routing_estimates(self, state, estimator, recipe=None):
+        from .rerouting import peak_activation_slots
+        time, peers, baseline, derivation = recipe or self._routing_input(state, estimator)
+        alive = set(state.survivor_state.workers)
+        pp, nm = len(peers), state.pipeline_micro_batches[0]
         routes, offsets = [], [0] * pp
         served_pipelines = {worker: set() for worker in alive}
         for pipeline, workers in enumerate(state.pipeline_workers):
@@ -317,7 +349,6 @@ class DecisionCenter:
                         continue
                     routes.append(StageTaskRoute(pipeline, stage, micro_batch, owner))
                     served_pipelines[owner].add(pipeline)
-        baseline = estimator.memory(layout, (self.memory_capacity_bytes,) * pp, micro_batches=nm)
         peaks = peak_activation_slots(pp, state.pipeline_micro_batches, routes) if all(peers) else {}
         rows, memory_reasons = [], []
         for pipeline, workers in enumerate(state.pipeline_workers):
@@ -343,6 +374,22 @@ class DecisionCenter:
         memory = MemoryEstimate(tuple(rows), {"equation": 14, "baseline": baseline.derivation,
             "boundary": "peak live 1F1B graphs per worker, one copy of static state"}, tuple(memory_reasons))
         return time, memory, tuple(routes), derivation
+
+    @staticmethod
+    def _migration_peak(manifest, sources, estimator):
+        """Per-worker old AdamW state + gradient reserve + incoming state through ACK."""
+        mem = estimator.profile["steps"][-1]["memory"]["modules"]
+        held = {i.worker: sum(t.nbytes for t in i.tensors)
+                          + sum(mem[m]["gradient_bytes"] for m in {t.module_id for t in i.tensors})
+                for i in sources.inventories}
+        live = held.copy()
+        for action in manifest.actions:
+            if not action.retained:
+                live[action.destination] += action.tensor.nbytes
+        peak = max(max(live[w] + estimator.workspace(s.modules),
+                       manifest.plan.memory[s.pipeline].stages[s.stage]["peak_bytes"])
+                   for s, w in manifest.assignments)
+        return peak, max(held.values())
 
     def evaluate_candidates(self, state: RecoveryState, profile: dict) -> tuple[PolicyCandidate, PolicyCandidate]:
         """Evaluate rerouting and Algorithm 1's best dynamic plan independently of D."""
@@ -403,6 +450,28 @@ class DecisionCenter:
         execution, transition, reasons = dynamic, None, source_reasons
         if sources is not None:
             execution = restorer.plan(dynamic, sources)
+            if planner.chain:
+                peak, held = self._migration_peak(execution, sources, estimator)
+                # In production two steady budgets already fit below 62.98 GiB.
+                # If a tighter bound is configured, retry with headroom for all
+                # held sources, without relying on a particular matching.
+                if peak > self.transient_capacity_bytes:
+                    planner.memory_capacity_bytes = max(0, self.transient_capacity_bytes - held)
+                    planner.splits = {}
+                    try:
+                        dynamic = planner.best_dynamic_plan(survivors)
+                    except NoFeasibleDynamicPlanError:
+                        reasons = (f"estimated migration peak {peak:g} exceeds transient capacity",)
+                    else:
+                        execution = restorer.plan(dynamic, sources)
+                        peak, _ = self._migration_peak(execution, sources, estimator)
+                        derivation["time"] = dynamic.time.derivation
+                if peak > self.transient_capacity_bytes:
+                    reasons = (f"estimated migration peak {peak:g} exceeds transient capacity",)
+                # The controller's measured elapsed window already includes this search.
+                derivation.update(estimated_transient_peak_bytes=peak, search_wall_s=search_time,
+                                  unoverlapped_search_time_s=0.)
+                search_time = 0.
             try:
                 transition = restorer.estimate_transition(execution, unoverlapped_search_time_s=search_time)
             except MissingTransitionCalibrationError as error:
@@ -435,7 +504,13 @@ class DecisionCenter:
                   "tie_break": "smaller transition, then stable plan ID (project rule)", "candidates": []}
         usable = []
         for candidate in candidates:
-            row = asdict(candidate)
+            # Dispatch uses the candidate itself. Do not serialize a second copy
+            # of a full migration manifest and per-micro-batch routes for logging.
+            if "estimated_transient_peak_bytes" in candidate.derivation:
+                row = asdict(replace(candidate, execution=None))
+                row["estimated_transient_peak_bytes"] = candidate.derivation["estimated_transient_peak_bytes"]
+            else:
+                row = asdict(candidate)
             row.update(estimated_transition_time_s=candidate.estimated_transition_time_s,
                        feasible=candidate.feasible, score=None, throughput_samples_s=None,
                        useful_window_fraction=None, selected=False, rejection_reasons=candidate.reasons)

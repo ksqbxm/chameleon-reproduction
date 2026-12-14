@@ -6,6 +6,7 @@ across target slots. No transition estimate is fabricated here.
 """
 
 from dataclasses import asdict, dataclass, field
+from functools import lru_cache
 from itertools import accumulate, combinations, product
 
 from .contracts import ClusterState, ModelConfig, WorkerIdentity, _finite, _integer, stable_hash
@@ -179,6 +180,84 @@ class NoFeasibleDynamicPlanError(RuntimeError):
         super().__init__("; ".join(reasons))
 
 
+def _chain_distribution(total, nm, r_dp, allowed, split):
+    """Find the exact minimax length/batch tuple without expanding all partitions.
+
+    For one PP length, candidate batches start at the proportional floor and
+    extend by at most DP-1. With Nm >= workers, none need zero repair. Eq. 11
+    and Eq. 14 are nondecreasing in the number of micro-batches (adding one
+    only inserts dependencies). Thus a duration cap gives a closed interval
+    of feasible batches per length. Floors over lengths summing to total never
+    exceed Nm, so testing the sum of the upper ends suffices.
+    """
+    if nm < total:
+        raise ValueError("chain search requires at least one micro-batch per survivor")
+    if not allowed:
+        return None
+    degrees = tuple(d for d in r_dp if d*allowed[0] <= total <= d*allowed[-1])
+    if not degrees:
+        return None
+    floor = {p: nm*p//total for p in allowed}
+    times = {}
+    for p in allowed:
+        for m in range(floor[p], floor[p]+max(degrees)):
+            result = split(p, m)
+            if result is None:
+                break
+            times[p, m] = result[0]
+
+    def find(limit):
+        top = {}
+        for (p, m), t in times.items():
+            if t <= limit:
+                top[p] = m
+        lengths = sorted(top, reverse=True)
+
+        @lru_cache(None)
+        def capacity(n, k):
+            if k == 0:
+                return 0 if n == 0 else -nm
+            return max((top[p] + capacity(n-p, k-1) for p in lengths
+                        if (k-1)*lengths[-1] <= n-p <= (k-1)*lengths[0]), default=-nm)
+
+        @lru_cache(None)
+        def recover(n, k, minimum, need):
+            if k == 0:
+                return () if n == 0 and need <= 0 else None
+            # Preserve the original length_sets traversal for tied optima.
+            for p in lengths:
+                if minimum <= p <= n//k and capacity(n-p, k-1) >= need-top[p]:
+                    tail = recover(n-p, k-1, p, need-top[p])
+                    if tail is not None:
+                        return (p, *tail)
+
+        for dp in degrees:
+            if capacity(total, dp) < nm:
+                continue
+            pp = recover(total, dp, allowed[0], nm)
+            if pp is None:
+                continue
+            # First lexicographic feasible batch vector, as in batch_distributions.
+            batch = [floor[p] for p in pp]
+            left = nm - sum(batch)
+            for i in reversed(range(dp)):
+                add = min(left, top[pp[i]]-batch[i])
+                batch[i] += add
+                left -= add
+            assert not left
+            return limit, pp, tuple(batch), tuple(split(p, m) for p, m in zip(pp, batch))
+
+    thresholds = sorted(set(times.values()))
+    lo, hi = 0, len(thresholds)
+    while lo < hi:
+        middle = (lo + hi) // 2
+        if find(thresholds[middle]) is None:
+            lo = middle + 1
+        else:
+            hi = middle
+    return find(thresholds[lo]) if lo < len(thresholds) else None
+
+
 class Planner:
     def __init__(self, estimator: Estimator, *, config: ModelConfig, r_dp, r_pp,
                  memory_capacity_bytes: int):
@@ -193,6 +272,12 @@ class Planner:
         self.r_pp = _range_values("Rpp", r_pp)
         self.memory_capacity_bytes = memory_capacity_bytes
         self.global_micro_batches = (config.global_batch_size + config.micro_batch_size - 1) // config.micro_batch_size
+        self.chain = getattr(config, "chain", False)
+        if self.chain:
+            from .eval_config import layout_costs
+            self.profile_hash = stable_hash(estimator.profile)
+            self.estimator.workspace_rows = {row["name"]: row for row in layout_costs(config)}
+            self.splits = {}
 
     def candidates(self, state: ClusterState):
         """Enumerate only this state's dynamic candidates, retaining OOM diagnostics."""
@@ -224,16 +309,16 @@ class Planner:
 
     def paper_best(self, state):
         """Section IV-A. Minimize each pipeline independently before taking the maximum."""
-        from .partition_search import best_split
+        from .partition_search import best_split, pipeline_duration
         from .eval_config import layout_costs, partition
-        from .estimators import estimate_pipeline_time
         if state.global_batch_size != self.config.global_batch_size:
             raise ValueError("state must preserve the configured global batch size")
         order = tuple(self.estimator.profile["identity"]["module_order"])
         workers = tuple(sorted(state.workers, key=lambda w:w.worker_id))
         total, nm = len(workers), self.global_micro_batches
-        rows = layout_costs(self.config)
-        cached, best = {}, None
+        rows = list(self.estimator.workspace_rows.values()) if self.chain else layout_costs(self.config)
+        cached, best = self.splits if self.chain else {}, None
+        minimax = {}
         # Equation 14 uses the same averaged decoder costs at every stage. Check
         # each prefix before expanding its remainder choices, including endpoints.
         mem = self.estimator.profile["steps"][-1]["memory"]["modules"]
@@ -255,21 +340,24 @@ class Planner:
                     endpoints = (order[:1] if i==0 else ()) + (order[-2:] if i==pp-1 else ())
                     saved = sum(map(activation,endpoints)) + (activation("loss_and_runtime") if i==pp-1 else 0)
                     peak = count*block_state + sum(map(static,endpoints)) + min(pp-i,batch)*(count*block_acts+saved)
-                    return peak <= self.memory_capacity_bytes
+                    return peak + self.estimator.workspace((*endpoints, blocks[0])) <= self.memory_capacity_bytes
                 limit = best[0] if best else float("inf")
                 selected = best_split(order,len(blocks),pp,batch,durations,fits,limit)
                 # Also try the initial minimax partition. Apply the same measured HBM filter.
-                _, stages = partition(rows,pp,batch)
-                layout = tuple(stages)
+                slots = min(batch, pp)
+                if (pp,slots) not in minimax:
+                    _, stages = partition(rows,pp,slots,nonempty=self.chain)
+                    minimax[pp,slots] = tuple(stages)
+                layout = minimax[pp,slots]
                 if self.estimator.memory(layout,(self.memory_capacity_bytes,)*pp,micro_batches=batch).feasible:
                     f,b = self.estimator.stage_durations(layout)
-                    seconds = estimate_pipeline_time(f,b,batch).step_time_s
+                    seconds = pipeline_duration(f,b,batch)
                     if seconds < (selected[0] if selected else limit):
                         selected = seconds,layout
                 cached[key] = selected
             return cached[key]
         total_state=sum(map(static,order))
-        allowed = tuple(pp for pp in self.r_pp if pp <= len(blocks)+2 and
+        allowed = tuple(pp for pp in self.r_pp if pp <= len(blocks)+(0 if self.chain else 2) and
                         total_state <= pp*self.memory_capacity_bytes)
         def length_sets(remaining,slots,minimum):
             if slots == 0:
@@ -281,7 +369,9 @@ class Planner:
                 if minimum <= length and length*slots <= remaining <= length+allowed[-1]*(slots-1):
                     for suffix in length_sets(remaining-length,slots-1,length):
                         yield (length,*suffix)
-        for dp in self.r_dp:
+        if self.chain:
+            best = _chain_distribution(total, nm, self.r_dp, allowed, split)
+        for dp in (() if self.chain else self.r_dp):
             if dp>nm or not allowed:
                 continue
             for lengths in length_sets(total,dp,allowed[0]):
@@ -299,7 +389,8 @@ class Planner:
         _,lengths,batch,parts=best
         layouts=tuple(p[1] for p in parts)
         return DynamicPlan(state.global_batch_size,state.generation,workers,stable_hash(self.estimator.profile),
-                           lengths,batch,layouts,self.estimator.dynamic_time(layouts,batch,global_micro_batches=nm),
+                           lengths,batch,layouts,self.estimator.dynamic_time(layouts,batch,global_micro_batches=nm,
+                                                                            trace=not self.chain),
                            tuple(self.estimator.memory(layout,(self.memory_capacity_bytes,)*len(layout),pipeline=i,
                                                        micro_batches=batch[i])
                                  for i,layout in enumerate(layouts)))

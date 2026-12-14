@@ -28,7 +28,8 @@ def idle_nodes(output, expected, count):
         states[parts[0]] = parts[1]
     if set(states) != set(expected):
         raise ValueError("check_idle did not report the selected allocation exactly once")
-    idle = sorted(node for node in states if states[node] == "TRUE_IDLE")
+    # Keep the full live probe as evidence before applying the known exclusion.
+    idle = sorted(node for node in states if states[node] == "TRUE_IDLE" and node != "a14r4n15")
     if len(idle) < count:
         raise ValueError(f"only {len(idle)} eligible idle nodes; need {count}")
     return idle[:count]
@@ -53,11 +54,6 @@ def select_idle(run, count, jobid, nodelist):
         if not subset or not set(subset) <= set(nodes) or len(subset) != len(set(subset)):
             raise ValueError("requested nodes outside allocation or duplicated")
         nodes, hosts = subset, nodelist
-    if "a14r4n15" in nodes:
-        nodes.remove("a14r4n15")
-        if len(nodes) < count:
-            raise ValueError(f"only {len(nodes)} nodes after excluding a14r4n15; need {count}")
-        hosts = ",".join(nodes)
     argv = idle_command(job, hosts, len(nodes))
     result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
     save(run / "preflight/probe.json", dict(job=job, argv=argv, stdout=result.stdout,

@@ -1,7 +1,6 @@
 """SOFT workload validation and minimum-peak contiguous initial partitions."""
 import os
 from pathlib import Path
-import runpy
 
 from .contracts import stable_hash
 from .eval_io import external, file_hash, read, save
@@ -53,6 +52,7 @@ def validate_spec(s, *, soft_root=None):
     if s["mode"] == ATOMIC:
         # Use the versioned producer's validation, including the seeded physical trace.
         source = reference_config() if soft_root is None else Path(soft_root)/"experiments/e2e_eval/config.py"
+        import runpy
         runpy.run_path(str(source))["validate_spec"](s)
         if s["method"] != "soft" or s["config_id"] != stable_hash({k:v for k,v in s.items() if k != "config_id"}):
             raise ValueError("invalid SOFT atomic reference identity")
@@ -194,7 +194,7 @@ def layout_costs(c):
     return rows
 
 
-def partition(rows, pp, ga, lower=False):
+def partition(rows, pp, ga, lower=False, *, nonempty=False):
     """Minimax recurrence; the tuple of cut positions breaks exact ties."""
     n=len(rows)
     prev={0:(0,())}
@@ -209,6 +209,10 @@ def partition(rows, pp, ga, lower=False):
                 tmp=max(tmp,r["temporary"])
                 comm=max(comm,r["communication"])
                 reserve=max(reserve,r["recovery_reserve"])
+                # Layout v2 requires a decoder block in each contiguous segment.
+                # Attach embedding to block 0 and norm/head to the last block.
+                if nonempty and (end == 1 or (end < n and end >= n-2)):
+                    continue
                 if start in prev:
                     peak=total if lower else total+acts*min(pp-stage,ga)+tmp+comm+reserve
                     entry=max(peak,prev[start][0]), (*prev[start][1],end)

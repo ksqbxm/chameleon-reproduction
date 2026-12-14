@@ -11,6 +11,7 @@ from multiprocessing.connection import wait
 import os
 from pathlib import Path
 import tempfile
+import threading
 import time
 import traceback
 
@@ -276,9 +277,13 @@ class RuntimeErrorWithAudit(ProcessAuditError):
 
 
 def _write_reply(connection, directory, rank, kind, worker, **values):
-    """Publish a complete metadata file before sending a fixed-size control token."""
+    """Send chain reports through the relay, without a second host opening a newly written file."""
+    payload = dict(kind=kind, worker=asdict(worker), **values)
+    if os.environ.get("CHAMELEON_EVAL_MODE") == "chain":
+        connection.send_bytes(json.dumps(payload, allow_nan=False, separators=(",", ":")).encode())
+        return
     path = Path(directory) / f"rank-{rank}-{kind}.json"
-    write_json_atomic(path, dict(kind=kind, worker=asdict(worker), **values))
+    write_json_atomic(path, payload)
     connection.send_bytes(kind.encode("ascii"))
 
 
@@ -404,7 +409,7 @@ def _reduce_gradients(topology, rank, model, owner_groups, origin, optimizer=Non
 
 
 def _train_worker_step(topology, rank, model, optimizer, pp_group, owner_groups,
-                       state, profiler, origin, capture_path):
+                       state, profiler, origin, capture_path, *, prefix=None):
     # Formal Qwen measurements use the controller's clock. Preserve logical traces
     # for routing validation without collecting worker diagnostics in this path.
     if hasattr(model.config, "family") and profiler is None:
@@ -412,7 +417,7 @@ def _train_worker_step(topology, rank, model, optimizer, pp_group, owner_groups,
     if isinstance(topology, ReroutingTopology):
         from .rerouting import train_rerouted_step
         return train_rerouted_step(topology, rank, model, optimizer, pp_group, owner_groups,
-                                   state, origin, capture_path)
+                                   state, origin, capture_path, prefix=prefix)
     import torch.distributed as dist
     from .data import make_batch
     from .global_loss import micro_batch_loss_sum
@@ -422,6 +427,8 @@ def _train_worker_step(topology, rank, model, optimizer, pp_group, owner_groups,
     depth = len(pipeline_ranks)
     device, dtype = next(model.parameters()).device, next(model.parameters()).dtype
     batches = topology.micro_batches(state, pipeline)
+    if prefix is not None:
+        batches = batches[:max(1, int(len(batches) * prefix))]
     queue = build_1f1b_schedule(depth, len(batches), pipeline=pipeline)[stage]
     step_id = state.committed_global_step + 1
     optimizer.zero_grad(set_to_none=True)
@@ -479,6 +486,8 @@ def _train_worker_step(topology, rank, model, optimizer, pp_group, owner_groups,
             communication.extend(rows)
         if graphs:
             raise RuntimeError("pipeline left in-flight autograd graphs")
+        if prefix is not None:
+            return len(batches)
         if origin is not None:
             pipeline_s = time.monotonic() - start
         count = sum(len(batches[mb]) for mb in losses)
@@ -502,6 +511,36 @@ def _train_worker_step(topology, rank, model, optimizer, pp_group, owner_groups,
         report["consumed_samples"] = consumed
     _capture_worker_state(model, optimizer, capture_path)
     return report
+
+
+def _discard_prefix(topology, rank, model, optimizer, pp_group, owner_groups, state, device, offset, reference):
+    """Run a real 1F1B prefix. Only the stable clock rank records the timer signal."""
+    import torch
+    import torch.distributed as dist
+    signal = []
+    started = time.monotonic()
+    if rank == 0:
+        timer = threading.Timer(offset * reference, lambda: signal.append(time.monotonic()))
+        timer.start()
+    try:
+        with torch.random.fork_rng(devices=[device.index] if device.type == "cuda" else []):
+            n = _train_worker_step(topology, rank, model, optimizer, pp_group, owner_groups,
+                                   state, None, None, None, prefix=offset)
+        # Prefix has no gradient synchronization or optimizer update. The previous
+        # commit was acknowledged only after every owner SUM handle completed.
+        optimizer.zero_grad(set_to_none=True)
+        for param in model.parameters():
+            param.grad = None
+        dist.barrier()
+        _synchronize(device)
+        if rank == 0:
+            timer.join()
+            return dict(injection_s=signal[0], actual_offset_s=signal[0]-started,
+                        exit_ready_s=time.monotonic(), prefix_microbatches=n)
+        return dict(prefix_microbatches=n)
+    finally:
+        if rank == 0:
+            timer.cancel()
 
 
 def _complete_update(topology, rank, model, optimizer, owner_groups, losses, sample_count, origin):
@@ -627,6 +666,8 @@ def _runtime_worker(topology, rank, device_kind, backend, dtype_name, store_spec
         rerouting = isinstance(topology, ReroutingTopology)
         pipeline, stage = topology.location(rank)
         mixed = getattr(topology.config, "family", None) == "qwen3"
+        chain = getattr(topology.config, "chain", False)
+        last_commit = None
         if mixed:
             from .qwen import QwenStage
             from .mixed_precision import MasterAdam
@@ -642,6 +683,9 @@ def _runtime_worker(topology, rank, device_kind, backend, dtype_name, store_spec
             optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad),
                                      lr=lr, weight_decay=weight_decay, amsgrad=False)
         loaded = {}
+        if chain:
+            loaded.update(clock_id=f"{identity.worker_id}/{os.getpid()}/{time.monotonic_ns()}",
+                          memory_bytes=torch.cuda.mem_get_info(device)[1] if device.type == "cuda" else 0)
         if mixed and device.type=="cuda" and Path("/proc/self/maps").exists():
             libraries = {s.split()[-1] for s in Path("/proc/self/maps").read_text().splitlines() if "/" in s}
             loaded["loaded_libraries"] = sorted(p for p in libraries if any(k in Path(p).name.lower()
@@ -666,6 +710,25 @@ def _runtime_worker(topology, rank, device_kind, backend, dtype_name, store_spec
             command = connection.recv_bytes(maxlength=7)
             if command == b"stop":
                 break
+            if command == b"prefix":
+                offset, reference = connection.recv()
+                if not chain or not mixed or committed.committed_global_step < 2:
+                    raise RuntimeError("prefix needs a committed chain optimizer")
+                if device.type == "cuda":
+                    torch.cuda.reset_peak_memory_stats(device)
+                timing = _discard_prefix(topology, rank, model, optimizer, pp_group, owner_groups,
+                                         committed, device, offset, reference)
+                _write_reply(connection, directory, rank, "drained", identity,
+                             step_id=committed.committed_global_step, **timing)
+                continue
+            if command == b"fault" and chain:
+                # All workers ACKed the drained prefix. Simulate loss of this process
+                # without invoking any RCCL teardown collective on the failed rank.
+                os._exit(86)
+            if command == b"detect" and chain and rank == 0:
+                _write_reply(connection, directory, rank, "noticed", identity,
+                             step_id=committed.committed_global_step, detected_s=time.monotonic())
+                continue
             if command == b"profile":
                 _write_reply(connection, directory, rank, "profile", identity,
                              step_id=committed.committed_global_step,
@@ -682,7 +745,7 @@ def _runtime_worker(topology, rank, device_kind, backend, dtype_name, store_spec
                 continue
             if command in (b"recover", b"resume"):
                 debug = command == b"recover"
-                if mixed and device.type=="cuda":
+                if mixed and device.type=="cuda" and not chain:
                     torch.cuda.reset_peak_memory_stats(device)
                 target, manifest, store_path = connection.recv()
                 old_rank, old_identity = rank, identity
@@ -704,6 +767,7 @@ def _runtime_worker(topology, rank, device_kind, backend, dtype_name, store_spec
                              new_worker=asdict(new_identity), device=str(device), store=str(store_path))
                 if connection.recv_bytes(maxlength=7) != b"move":
                     raise RuntimeError("recovery requires survivor group ACKs before migration")
+                moving = time.monotonic()
                 if manifest is not None:
                     candidate, candidate_optimizer, evidence = transfer_state(manifest, old_identity,
                         {w.worker_id: w.rank for w in target.ranks}, structure, model, optimizer,
@@ -712,13 +776,15 @@ def _runtime_worker(topology, rank, device_kind, backend, dtype_name, store_spec
                     candidate, candidate_optimizer = model, optimizer
                     evidence = inspect_live_state(model, optimizer, committed.committed_global_step, debug=debug)
                 _write_reply(connection, directory, old_rank, "moved", old_identity,
-                             step_id=committed.committed_global_step, **evidence)
+                             step_id=committed.committed_global_step, transfer_s=time.monotonic()-moving, **evidence)
                 if connection.recv_bytes(maxlength=7) != b"groups":
                     raise RuntimeError("recovery requires all target tensor ACKs before training groups")
+                building = time.monotonic()
                 pp_group, owner_groups, specifications, p2p_warmup = _create_training_groups(
                     target, new_identity.rank, backend, device, dtype, timeout, groups)
                 owners = target.module_owners
                 _write_reply(connection, directory, old_rank, "staged", old_identity,
+                             group_build_s=time.monotonic()-building,
                              step_id=committed.committed_global_step, new_worker=asdict(new_identity),
                              pid=os.getpid(), device=str(device), backend=backend,
                              **(dict(peak_allocated_bytes=torch.cuda.max_memory_allocated(device),
@@ -738,7 +804,12 @@ def _runtime_worker(topology, rank, device_kind, backend, dtype_name, store_spec
                 profiler = None
                 topology, identity, rank, committed = target, new_identity, new_identity.rank, target.state
                 rerouting = isinstance(topology, ReroutingTopology)
+                barrier = time.monotonic()
+                if chain:
+                    dist.barrier()
+                    _synchronize(device)
                 _write_reply(connection, directory, old_rank, "set", old_identity,
+                             barrier_s=time.monotonic()-barrier,
                              step_id=committed.committed_global_step, new_worker=asdict(identity),
                              released_after_ack=True)
                 continue
@@ -755,9 +826,15 @@ def _runtime_worker(topology, rank, device_kind, backend, dtype_name, store_spec
                 if device.type=="cuda":
                     torch.cuda.reset_peak_memory_stats(device)
                 optimizer.committed_step = committed.committed_global_step
+            compute_start = time.monotonic()
             report = _train_worker_step(topology, rank, model, optimizer, pp_group, owner_groups,
                                         committed, profiler, origin, capture_path)
-            if mixed:
+            if chain:
+                # Ordinary PP does not need a 256-rank trace on every commit.
+                if not rerouting and profiler is None:
+                    for key in ("trace", "communication", "allreduces", "synchronization_rounds"):
+                        report.pop(key, None)
+            elif mixed:
                 with (Path(directory).parent / f"rank-{index}-{identity.worker_id}.jsonl").open("a", encoding="utf-8") as log:
                     log.write(json.dumps(dict(rank=rank, worker=asdict(identity),generation=identity.generation, sequence=step_id,event="optimizer_complete",attempt=Path(directory).name,monotonic_ns=time.monotonic_ns(),loss=report["loss_global_sum"],sample_count=report["global_sample_count"]))+"\n")
             if mixed and device.type == "cuda":
@@ -768,6 +845,7 @@ def _runtime_worker(topology, rank, device_kind, backend, dtype_name, store_spec
             if connection.recv_bytes(maxlength=7) != b"commit":
                 raise RuntimeError("worker requires controller commit after optimizer acknowledgement")
             committed = replace(committed, committed_global_step=step_id)
+            now = time.monotonic()
             if mixed and step_id == 2 and profiler is not None:
                 _profile_record = profiler.snapshot()
                 profiler = None
@@ -776,6 +854,10 @@ def _runtime_worker(topology, rank, device_kind, backend, dtype_name, store_spec
                            else dict(pp_size=max(topology.pipeline_lengths), pipeline_lengths=topology.pipeline_lengths))
                 profiler = Profiler(model, optimizer, dp_size=topology.dp_size, rank=rank, **options)
             metadata = {}
+            if chain:
+                metadata.update(interval_start_s=last_commit if last_commit is not None else compute_start,
+                                interval_end_s=now, compute_start_s=compute_start)
+                last_commit = now
             if mixed and step_id == 1:
                 from .state_sources import adamw_inventory
                 metadata["tensors"] = [asdict(t) for t in adamw_inventory(model, optimizer, committed_global_step=step_id)]
@@ -894,6 +976,7 @@ class DistributedRuntime:
             raise TimeoutError(f"runtime {kind} exceeded hard timeout {self.timeout_s}s")
 
     def _collect(self, kind, deadline, *, ranks=None):
+        inline = os.environ.get("CHAMELEON_EVAL_MODE") == "chain"
         pending = set(range(len(self.connections)) if ranks is None else ranks)
         result = {}
         while pending:
@@ -902,13 +985,18 @@ class DistributedRuntime:
             for connection in wait(pipes, timeout=min(.1, max(0, deadline - time.monotonic()))):
                 rank = self.connections.index(connection)
                 try:
-                    token = connection.recv_bytes(maxlength=7)
+                    if inline:
+                        message = json.loads(connection.recv_bytes())
+                        token = message["kind"].encode("ascii")
+                    else:
+                        token = connection.recv_bytes(maxlength=7)
                 except EOFError as exc:
                     raise RuntimeError("runtime worker exited before the expected reply") from exc
                 received_s = time.monotonic() - self.origin
                 if token not in (kind.encode("ascii"), b"error"):
                     raise RuntimeError("runtime reply protocol mismatch")
-                message = json.loads((self.directory / f"rank-{rank}-{token.decode('ascii')}.json").read_text(encoding="utf-8"))
+                if not inline:
+                    message = json.loads((self.directory / f"rank-{rank}-{token.decode('ascii')}.json").read_text(encoding="utf-8"))
                 worker = WorkerIdentity(**message["worker"])
                 if message.get("kind") != token.decode("ascii") or worker != self.topology.ranks[rank]:
                     raise RuntimeError("runtime reply identity or protocol mismatch")
@@ -1013,6 +1101,10 @@ class DistributedRuntime:
             for connection in self.connections:
                 connection.send_bytes(b"commit")
             safe = self._collect("safe", deadline)
+            if getattr(self.topology.config, "chain", False):
+                for report, receipt in zip(reports, safe):
+                    for key in ("interval_start_s", "interval_end_s", "compute_start_s"):
+                        report[key] = receipt[key]
             if self.dtype == "bfloat16" and step_id == 1:
                 self._cache_metadata(safe)
             result = {"step_id": step_id, "sample_ids": list(sample_ids),
@@ -1037,6 +1129,29 @@ class DistributedRuntime:
             for connection in self.connections:
                 connection.send_bytes(b"profile")
             return [reply["profile"] for reply in self._collect("profile", deadline)]
+
+    def inject_prefix(self, failure, offset, reference):
+        """Drain all logical pipelines, then retire victims under their physical IDs."""
+        victims = self._failed_ranks(failure)
+        if 0 in victims or not 0 < offset < 1 or reference <= 0 or not self.topology.config.chain:
+            raise ValueError("invalid chain fault or clock victim")
+        with self._abort_on_error():
+            deadline = time.monotonic() + self.timeout_s
+            for conn in self.connections:
+                conn.send_bytes(b"prefix")
+                conn.send((offset, reference))
+            replies = self._collect("drained", deadline)
+            for rank in victims:
+                self.connections[rank].send_bytes(b"fault")
+            for rank in victims:
+                self.processes[rank].join(30)
+                if self.processes[rank].exitcode != 86:
+                    raise RuntimeError(f"rank {rank} did not exit at the communication safe point")
+            self.connections[0].send_bytes(b"detect")
+            noticed, = self._collect("noticed", deadline, ranks=[0])
+            result = {k:replies[0][k] for k in ("injection_s","actual_offset_s","exit_ready_s","prefix_microbatches")}
+            result["detect_s"] = noticed["detected_s"] - result["injection_s"]
+            return result
 
     def inspect_state(self):
         """Explicit diagnostic API. Opt into content checks during this validation run."""
@@ -1203,9 +1318,15 @@ class DistributedRuntime:
             else:
                 store_spec = self.launcher.store_spec((self.directory.name+"-" if self.dtype=="bfloat16" else "")+f"generation-{new_state.generation}")
             began = time.monotonic()
+            if manifest is not None and getattr(target.config, "chain", False):
+                from .recovery import worker_transfers
+                transfers = worker_transfers(manifest)
+            else:
+                transfers = None
             for rank in ranks:
                 self.connections[rank].send_bytes(b"recover" if self._debug_validate_state else b"resume")
-                self.connections[rank].send((target, manifest, store_spec))
+                payload = transfers[self.topology.ranks[rank]] if transfers is not None else manifest
+                self.connections[rank].send((target, payload, store_spec))
             joined = self._collect("joined", deadline, ranks=ranks)
             for row in joined:
                 if (row["pid"] != self.processes[row["worker"].rank].pid
@@ -1285,7 +1406,10 @@ class DistributedRuntime:
             # Keep metadata only. No tensor values or reference state enter recovery.
             for field in ("joined", "targets", "staged", "installed"):
                 result[field] = [dict(r, worker=asdict(r["worker"])) for r in result[field]]
-            self.recoveries.append(result)
+            if getattr(target.config, "chain", False):
+                self.recoveries.append(dict(policy=result["policy"], generation=new_state.generation))
+            else:
+                self.recoveries.append(result)
             return result
 
     def close(self, error=None):
@@ -1303,7 +1427,8 @@ class DistributedRuntime:
                         connection.send_bytes(b"stop")
                     except (OSError, EOFError):
                         pass
-                deadline = time.monotonic() + min(self.timeout_s, 10)
+                grace = 120 if getattr(self.topology.config, "chain", False) else 10
+                deadline = time.monotonic() + min(self.timeout_s, grace)
                 try:
                     wait_processes(self.processes, deadline, "runtime shutdown")
                 except (RuntimeError, TimeoutError) as exc:

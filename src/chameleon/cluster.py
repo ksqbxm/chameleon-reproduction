@@ -2,12 +2,16 @@
 
 import argparse
 from datetime import timedelta
+import errno
+import hashlib
+import hmac
 import json
 import multiprocessing as mp
 from multiprocessing import AuthenticationError
 from multiprocessing.connection import Client, Connection, answer_challenge, deliver_challenge, wait
 import os
 from pathlib import Path
+from select import select
 import socket
 import threading
 import time
@@ -94,6 +98,56 @@ def _connect(host, port, authkey, deadline):
             time.sleep(0.2)
 
 
+def _chain_key():
+    """The launcher exports a fresh key to this step via Slurm and Docker environments."""
+    if os.environ.get("CHAMELEON_EVAL_MODE") != "chain":
+        return None
+    key = bytes.fromhex(os.environ["CHAMELEON_CHAIN_KEY"])
+    if len(key) != 32:
+        raise ValueError("invalid chain launch key")
+    return key
+
+
+def _bootstrap_ports(key):
+    digest = hashlib.sha256(b"bootstrap" + key).digest()
+    return [15000 + int.from_bytes(digest[i:i+4], "big") % 16000 for i in range(0, 16, 4)]
+
+
+def _bootstrap_listener(host, key, controller_port):
+    for port in _bootstrap_ports(key):
+        if port != controller_port:
+            try:
+                # create_server sets SO_REUSEADDR on POSIX.
+                return socket.create_server((host, port), backlog=128)
+            except OSError as error:
+                if error.errno != errno.EADDRINUSE:
+                    raise
+    raise RuntimeError(f"no available bootstrap port on {host}")
+
+
+def _endpoint_frame(key, port):
+    data = port.to_bytes(2, "big")
+    return data + hmac.digest(key, b"control:" + data, "sha256")
+
+
+def _discover_endpoint(host, key, deadline):
+    """Only accept an authenticated response for this run, even if another step owns a candidate."""
+    ports = _bootstrap_ports(key)
+    while time.monotonic() < deadline:
+        for port in ports:
+            try:
+                with socket.create_connection((host, port), timeout=.5) as peer:
+                    with peer.makefile("rb") as stream:
+                        frame = stream.read(34)
+                    actual = int.from_bytes(frame[:2], "big")
+                    if actual and hmac.compare_digest(frame, _endpoint_frame(key, actual)):
+                        return actual
+            except OSError:
+                pass
+        time.sleep(.1)
+    raise TimeoutError(f"no signed chain endpoint on {host}, candidates {ports}")
+
+
 def _receive(connection, deadline, label):
     if not connection.poll(max(0., deadline - time.monotonic())):
         raise TimeoutError(f"cluster {label} did not arrive within the launch timeout")
@@ -148,7 +202,8 @@ class NodeAgent:
                 arguments["behavior"], arguments["directory"], arguments["capture_state"], index))
             old_cache = {}
             try:
-                if os.environ.get("CHAMELEON_EVAL_MODE") == "atomic256":
+                mode = os.environ.get("CHAMELEON_EVAL_MODE")
+                if mode == "atomic256" or (mode == "chain" and arguments["device_kind"] == "cuda"):
                     # spawn inherits these before unpickling the model or importing torch.
                     for key, name in (("TRITON_CACHE_DIR","triton"), ("TORCHINDUCTOR_CACHE_DIR","inductor")):
                         old_cache[key] = os.environ.get(key)
@@ -177,8 +232,13 @@ class NodeAgent:
         if command == "capacity":
             import torch
             from .profiler import device_identity
-            from .eval_data import verify_cache
-            return {"cache_manifest_sha256":verify_cache(Path(request["cache_dir"])),
+            from .eval_io import verify_cache
+            cache = Path(request["cache_dir"])
+            # The login preflight already hashes every array. Check the pinned manifest
+            # on each mount without reading all the arrays 32 times over NFS.
+            digest = (hashlib.sha256((cache / "cache.json").read_bytes()).hexdigest()
+                      if os.environ.get("CHAMELEON_EVAL_MODE") == "chain" else verify_cache(cache))
+            return {"cache_manifest_sha256":digest,
                     "devices": [dict(index=i, free=int(free), total=int(total), identity=device_identity(torch.device("cuda",i)))
                                 for i in range(torch.cuda.device_count())
                                 for free,total in [torch.cuda.mem_get_info(i)]],
@@ -208,21 +268,16 @@ class NodeAgent:
         raise ValueError(f"unknown cluster agent command {command!r}")
 
 
-def agent_main(argv=None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m chameleon.cluster")
-    parser.add_argument("--controller", required=True, help="host:0 discovers the bound port in the run directory")
-    parser.add_argument("--authkey-file")
-    parser.add_argument("--artifact-dir", default="artifacts/test-results")
-    parser.add_argument("--devices", type=int, help="override this node's device count")
-    parser.add_argument("--timeout-s", type=float, default=300.)
-    arguments = parser.parse_args(argv)
-    host, _, port = arguments.controller.rpartition(":")
+def _register_agent(arguments, host, port):
+    deadline = time.monotonic() + arguments.timeout_s
+    authkey = _chain_key()
+    if authkey is not None:
+        port = _discover_endpoint(host, authkey, deadline)
+        return authkey, port, _connect(host, port, authkey, deadline)
     root = Path(arguments.artifact_dir)
     root.mkdir(parents=True, exist_ok=True)
-    devices = _device_count(arguments.devices)
-    # The controller reads worker replies as files, so prove this node shares the directory.
+    # Legacy runs still read worker replies as files.
     write_json_atomic(root / probe_name(socket.gethostname(), os.getpid()), {})
-    deadline = time.monotonic() + arguments.timeout_s
     if port == "0":
         while True:
             os.listdir(root)
@@ -237,15 +292,29 @@ def agent_main(argv=None) -> int:
     while True:
         authkey = _read_authkey(authkey_path, deadline)
         try:
-            connection = _connect(host, int(port), authkey, deadline)
-            break
+            return authkey, int(port), _connect(host, int(port), authkey, deadline)
         except AuthenticationError:
             if time.monotonic() >= deadline:
                 raise
             time.sleep(0.5)
-    agent = NodeAgent(host, int(port), authkey)
+
+
+def agent_main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m chameleon.cluster")
+    parser.add_argument("--controller", required=True, help="host:0 discovers the bound controller port")
+    parser.add_argument("--authkey-file")
+    parser.add_argument("--artifact-dir", default="artifacts/test-results")
+    parser.add_argument("--devices", type=int, help="override this node's device count")
+    parser.add_argument("--timeout-s", type=float, default=300.)
+    arguments = parser.parse_args(argv)
+    host, _, port = arguments.controller.rpartition(":")
+    devices = _device_count(arguments.devices)
+    authkey, port, connection = _register_agent(arguments, host, port)
+    agent = NodeAgent(host, port, authkey)
     try:
-        connection.send({"role": "agent", "host": socket.gethostname(), "pid": os.getpid(),
+        node = (os.environ["CHAMELEON_NODE_HOST"] if os.environ.get("CHAMELEON_EVAL_MODE") == "chain"
+                else socket.gethostname())
+        connection.send({"role": "agent", "host": node, "pid": os.getpid(),
                          "devices": devices, "node_index":os.environ.get("CHAMELEON_NODE_INDEX")})
         while True:
             try:
@@ -362,6 +431,9 @@ class ClusterLauncher:
         self.timeout_s = timeout_s
         self.root = Path(artifact_dir)
         self.root.mkdir(parents=True, exist_ok=True)
+        self._authkey = _chain_key()
+        self.chain = self._authkey is not None
+        self.bootstrap_port = None
         # Bind before publishing the key, so a failed bind leaves no authkey behind.
         self._socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -369,14 +441,15 @@ class ClusterLauncher:
         self._socket.listen(128)
         self.port = self._socket.getsockname()[1]
         self.authkey_path = Path(authkey_file) if authkey_file else self.root / AUTHKEY_FILE
-        self._authkey = os.urandom(32)
-        try:
-            _write_authkey(self.authkey_path, self._authkey)
-            write_json_atomic(self.root/"endpoint.json",dict(host=self.host,port=self.port),fsync=True)
-        except BaseException:
-            self._socket.close()
-            self.authkey_path.unlink(missing_ok=True)
-            raise
+        if not self.chain:
+            self._authkey = os.urandom(32)
+            try:
+                _write_authkey(self.authkey_path, self._authkey)
+                write_json_atomic(self.root/"endpoint.json",dict(host=self.host,port=self.port),fsync=True)
+            except BaseException:
+                self._socket.close()
+                self.authkey_path.unlink(missing_ok=True)
+                raise
         self.agents, self._store = [], None
 
     def _accept(self, deadline):
@@ -396,10 +469,21 @@ class ClusterLauncher:
             except (AuthenticationError, EOFError, OSError):
                 connection.close()
 
-    def start(self):
-        """Accept one agent per node and prove the working directory is actually shared."""
+    def _register(self, bootstrap=None):
         deadline = time.monotonic() + self.timeout_s
         while len(self.agents) < self.nodes:
+            if bootstrap is not None:
+                ready, _, _ = select([self._socket, bootstrap], [], [], max(0, deadline - time.monotonic()))
+                if not ready:
+                    raise TimeoutError(f"registered {len(self.agents)} of {self.nodes} chain agents")
+                if bootstrap in ready:
+                    with bootstrap.accept()[0] as peer:
+                        try:
+                            peer.sendall(_endpoint_frame(self._authkey, self.port))
+                        except OSError:
+                            pass
+                if self._socket not in ready:
+                    continue
             connection = self._accept(deadline)
             hello = _receive(connection, deadline, "agent registration")
             if hello.get("role") != "agent":
@@ -409,6 +493,19 @@ class ClusterLauncher:
             if sorted(int(a.node_index) for a in self.agents) != list(range(self.nodes)):
                 raise ValueError("agent node indices differ from Slurm placement")
             self.agents.sort(key=lambda a:int(a.node_index))
+
+    def start(self):
+        """Keep the kernel-assigned port bound throughout endpoint discovery and registration."""
+        if self.chain:
+            with _bootstrap_listener(self.host, self._authkey, self.port) as server:
+                self.bootstrap_port = server.getsockname()[1]
+                self._register(server)
+            if any(a.node_index is None or a.devices != 8 for a in self.agents):
+                raise ValueError("chain requires 8 devices per indexed Slurm node")
+            if len({a.host for a in self.agents}) != self.nodes:
+                raise ValueError("duplicate chain node")
+            return self
+        self._register()
         try:
             list(self.root.iterdir())
         except OSError:
@@ -481,13 +578,17 @@ class ClusterLauncher:
             except (OSError, EOFError, RuntimeError, TimeoutError) as error:
                 nodes.append(dict(host=agent.host,pid=agent.pid,error=str(error)))
             agent.connection.close()
-            self._probe(agent).unlink(missing_ok=True)
+            if not self.chain:
+                self._probe(agent).unlink(missing_ok=True)
         self.agents.clear()
         ports = [self.port] + ([self.store_port] if self._store is not None else [])
+        if self.bootstrap_port:
+            ports.append(self.bootstrap_port)
         self._store = None
         self._socket.close()
-        self.authkey_path.unlink(missing_ok=True)
-        (self.root/"endpoint.json").unlink(missing_ok=True)
+        if not self.chain:
+            self.authkey_path.unlink(missing_ok=True)
+            (self.root/"endpoint.json").unlink(missing_ok=True)
         deadline = time.monotonic()+5
         while True:
             listening,reusable = audit_tcp_ports(ports,self.host)

@@ -3,7 +3,6 @@ from math import isfinite
 from typing import NamedTuple
 
 from .estimators import estimate_pipeline_time
-from .schedule import build_1f1b_schedule
 
 
 class _Slice(NamedTuple):
@@ -15,17 +14,33 @@ class _Slice(NamedTuple):
     lower: int
 
 
-def _stage_bound(queue, forward, backward, prefix, suffix, batch):
+def _stage_bound(warmup, forward, backward, prefix, suffix, batch):
     """Relax the schedule to one stage and the minimum round trip through its suffix."""
-    end = 0
-    ready = [0] * batch
-    for op in queue:
-        if op.kind == "forward":
+    warmup = min(warmup, batch)
+    end = forward * warmup
+    ready = [(j + 1) * forward + suffix for j in range(warmup)]
+    for j in range(batch):
+        if j + warmup < batch:
             end += forward
-            ready[op.micro_batch] = end + suffix
-        else:
-            end = max(end, ready[op.micro_batch]) + backward
+            ready.append(end + suffix)
+        end = max(end, ready[j]) + backward
     return prefix + end
+
+
+def pipeline_duration(forward, backward, batch):
+    """Eq. 11 without a per-operation trace. Slot j pairs F[j+warmup] with B[j]."""
+    pp = len(forward)
+    f, b = [0] * pp, [0] * pp
+    for j in range(1-pp, batch):
+        # Reverse order preserves the preceding stage's *previous* slot for F,
+        # and consumes the next stage's *current* slot for B.
+        for i in range(min(pp-1, j+pp-1), -1, -1):
+            has_forward = j+pp-1-i < batch
+            if has_forward:
+                f[i] = max(f[i] if j <= 0 else b[i], f[i-1] if i else 0) + forward[i]
+            if j >= 0:
+                b[i] = max(f[i] if has_forward else b[i], b[i+1] if i+1 < pp else 0) + backward[i]
+    return b[0]
 
 
 def best_split(order, blocks, pp, batch, durations, fits, limit=float("inf")):
@@ -47,7 +62,6 @@ def best_split(order, blocks, pp, batch, durations, fits, limit=float("inf")):
     prefix = [0]
     for f, b in durations:
         prefix.append(prefix[-1] + f + b)
-    queues = build_1f1b_schedule(pp, batch)
     for i in range(pp):
         for used in range(max(0, remainder - (pp - i)), min(i, remainder) + 1):
             start = 0 if i == 0 else 1 + i * base + used
@@ -60,7 +74,7 @@ def best_split(order, blocks, pp, batch, durations, fits, limit=float("inf")):
                 if start == end or not fits(i, base + extra):
                     continue
                 f, b = map(sum, zip(*durations[start:end]))
-                bound = _stage_bound(queues[i], f, b, prefix[start], prefix[-1] - prefix[end], batch)
+                bound = _stage_bound(pp-i-1, f, b, prefix[start], prefix[-1] - prefix[end], batch)
                 if bound < limit:
                     choices.append(_Slice(used + extra, start, end, f, b, bound))
             edges[i, used] = choices
@@ -82,18 +96,19 @@ def best_split(order, blocks, pp, batch, durations, fits, limit=float("inf")):
     def evaluate(path):
         return estimate_pipeline_time(tuple(e.forward for e in path), tuple(e.backward for e in path), batch)
 
-    estimate = evaluate(path)
-    best, chosen = estimate.step_time_s, path
+    best = pipeline_duration(tuple(e.forward for e in path), tuple(e.backward for e in path), batch)
+    chosen = path
     upper = min(limit, best)
     cuts = []
     while lower < upper:
+        estimate = evaluate(path)
         cuts.append(_critical_path(estimate.trace, pp))
         path = _find_improvement(edges, pp, upper, cuts)
         if not path:
             break
-        estimate = evaluate(path)
-        if estimate.step_time_s < best:
-            best, chosen = estimate.step_time_s, path
+        value = pipeline_duration(tuple(e.forward for e in path), tuple(e.backward for e in path), batch)
+        if value < best:
+            best, chosen = value, path
             upper = min(limit, best)
     if best >= limit:
         return None

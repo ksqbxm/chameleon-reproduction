@@ -33,6 +33,7 @@ class PlanCache:
     def __init__(self):
         self._entries: dict[str, _Entry] = {}
         self._routes = {}
+        self._splits = {}
         self._hits = 0
         self._misses = 0
 
@@ -43,6 +44,7 @@ class PlanCache:
     def clear(self):
         self._entries.clear()
         self._routes.clear()
+        self._splits.clear()
         self._hits = 0
         self._misses = 0
 
@@ -61,7 +63,7 @@ class PlanCache:
             "model_identity": planner.estimator.profile["identity"]["model_hash"],
             "config_identity": planner.estimator.profile["identity"]["config_hash"],
             "config": asdict(planner.config),
-            "profile_hash": stable_hash(planner.estimator.profile),
+            "profile_hash": planner.profile_hash if planner.chain else stable_hash(planner.estimator.profile),
             "search": {
                 "Rdp": planner.r_dp,
                 "Rpp": planner.r_pp,
@@ -85,11 +87,19 @@ class PlanCache:
         self._misses += 1
         try:
             survivors = recovery_state.survivor_state
+            if planner.chain:
+                # A single-pipeline split depends only on PP, local micro-batches,
+                # the measured configuration and the budget. Reuse it across
+                # generations, never a placement, manifest or source inventory.
+                key_split = (planner.profile_hash, planner.memory_capacity_bytes)
+                planner.splits = self._splits.setdefault(key_split, {})
             # Qwen's logical split depends on the number of survivors, before physical matching.
             plan = (planner.best_dynamic_plan(survivors) if template is None else
                     replace(template, survivors=tuple(sorted(survivors.workers, key=lambda w:w.worker_id))))
             entry = _Entry(plan, (), None)
         except NoFeasibleDynamicPlanError as error:
             entry = _Entry(None, error.reasons, error.rejected_plan)
-        self._entries[key] = deepcopy(entry)
+        # Chain precomputation stores up to 256 worker substitutions sharing
+        # one immutable template. Lookup already returns a defensive copy.
+        self._entries[key] = entry if planner.chain and template is not None else deepcopy(entry)
         return DynamicSearchLookup(key, False, entry.plan, entry.reasons, entry.rejected_plan)

@@ -137,6 +137,21 @@ def rebuild_stage(structure, modules, old_model, old_optimizer, target_tensors):
     return model, optimizer
 
 
+def worker_transfers(manifest):
+    """Dispatch only each worker's validated actions, retaining every round barrier."""
+    from types import SimpleNamespace
+    views = {w: SimpleNamespace(manifest_id=manifest.manifest_id, assignments=((slot, w),),
+                                actions=[], migration_rounds=[()] * len(manifest.migration_rounds))
+             for slot, w in manifest.assignments}
+    for action in manifest.actions:
+        views[action.destination].actions.append(action)
+    for i, row in enumerate(manifest.migration_rounds):
+        for action in row:
+            for worker in (action.source, action.destination):
+                views[worker].migration_rounds[i] += (action,)
+    return views
+
+
 def transfer_state(manifest, identity, new_ranks, structure, model, optimizer, device, committed_step, *, debug=False):
     """DSATUR P2P rounds over the survivor group; source memory remains held by caller."""
     import torch

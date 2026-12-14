@@ -201,6 +201,14 @@ class Estimator:
             raise ValueError("layer_modules must name unique measured model layers")
         self.profile = deepcopy(profile)
         self.layer_modules = tuple(layer_modules)
+        self.workspace_rows = {}
+
+    def workspace(self, modules):
+        """Use the chain's C1 temporary and communication allowances in addition to Eq. 14."""
+        if not self.workspace_rows:
+            return 0
+        return sum(max(self.workspace_rows[m][kind] for m in modules)
+                   for kind in ("temporary", "communication", "recovery_reserve"))
 
     def _layout(self, stage_modules):
         if not stage_modules or any(not stage for stage in stage_modules):
@@ -217,7 +225,7 @@ class Estimator:
                            for stage in stage_modules) for kind in ("forward", "backward"))
 
     def dynamic_time(self, layouts, pipeline_micro_batches: tuple[int, ...], *,
-                     global_micro_batches: int) -> TimeEstimate:
+                     global_micro_batches: int, trace: bool = True) -> TimeEstimate:
         """Eq. 10 selects the slowest pipeline; Eq. 11 computes each pipeline."""
         _integer("global_micro_batches", global_micro_batches)
         if not layouts or len(layouts) != len(pipeline_micro_batches):
@@ -231,7 +239,13 @@ class Estimator:
         estimates = []
         for pipeline, (layout, count) in enumerate(zip(layouts, pipeline_micro_batches)):
             forward, backward = self.stage_durations(layout)
-            estimates.append(estimate_pipeline_time(forward, backward, count, pipeline=pipeline))
+            if trace:
+                estimates.append(estimate_pipeline_time(forward, backward, count, pipeline=pipeline))
+            else:
+                from .partition_search import pipeline_duration
+                estimates.append(TimeEstimate(pipeline_duration(forward, backward, count),
+                    dict(equation=11, pipeline=pipeline, stage_forward_s=forward, stage_backward_s=backward,
+                         pipeline_micro_batches=count)))
         return TimeEstimate(max(e.step_time_s for e in estimates), {
             "equation": 10, "pipeline_equation": 11, "global_micro_batches": global_micro_batches,
             "pipeline_micro_batches": pipeline_micro_batches,
@@ -260,7 +274,7 @@ class Estimator:
         if self.profile["schema_version"] == 4:
             averages["average_gradient_bytes"] = sum(sizes[name]["gradient_bytes"] for name in layers) / len(layers)
         extras_static = tuple(sum(sizes[name]["parameter_bytes"] + (sizes[name]["gradient_bytes"] if self.profile["schema_version"]==4 else sizes[name]["parameter_bytes"]) + sizes[name]["adamw_bytes"]
-                                  for name in stage if name not in layers)
+                                  for name in stage if name not in layers) + self.workspace(stage)
                               for stage in stage_modules)
         extras_activation = [sum(activation[name] for name in stage if name not in layers) for stage in stage_modules]
         # Loss/runtime saved tensors belong to the output stage and cannot disappear from the estimate.

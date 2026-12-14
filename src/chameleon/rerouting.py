@@ -1,6 +1,6 @@
 """Logical 1F1B arbitration and real same-stage peer execution."""
 
-from collections import Counter
+from collections import Counter, deque
 import os
 import time
 
@@ -14,20 +14,25 @@ def execution_rounds(topology):
 
 
 def route_rounds(pp, batches, task_rank):
-    remaining = [op for p, count in enumerate(batches)
-                 for queue in build_1f1b_schedule(pp, count, pipeline=p) for op in queue]
+    # Only queue heads can be ready. Their pipeline/stage order already
+    # matches the canonical key order, including arbitration on shared peers.
+    remaining = [deque(queue) for p, count in enumerate(batches)
+                 for queue in build_1f1b_schedule(pp, count, pipeline=p)]
     completed, rounds = set(), []
     while remaining:
         selected, busy = [], set()
-        for op in sorted(remaining, key=lambda item: item.key):
+        for queue in remaining:
+            op = queue[0]
+            if not all(d in completed for d in op.dependencies):
+                continue
             rank = task_rank(op.pipeline, op.stage, op.micro_batch)
-            if rank not in busy and set(op.dependencies) <= completed:
-                selected.append(op)
+            if rank not in busy:
+                selected.append(queue.popleft())
                 busy.add(rank)
         if not selected:
             raise ValueError("routing operation dependencies cannot make progress")
         completed.update(op.key for op in selected)
-        remaining = [op for op in remaining if op.key not in completed]
+        remaining = [queue for queue in remaining if queue]
         rounds.append(tuple(selected))
     return tuple(rounds)
 
@@ -104,7 +109,7 @@ def validate_routing_reports(topology, state, reports):
 
 
 def train_rerouted_step(topology, rank, model, optimizer, pp_group, owner_groups,
-                        state, origin, capture_path):
+                        state, origin, capture_path, *, prefix=None):
     import torch
     import torch.distributed as dist
     from .data import make_batch
@@ -113,6 +118,8 @@ def train_rerouted_step(topology, rank, model, optimizer, pp_group, owner_groups
 
     device, dtype = next(model.parameters()).device, next(model.parameters()).dtype
     batches = tuple(topology.micro_batches(state, p) for p in range(topology.dp_size))
+    if prefix is not None:
+        batches = tuple(row[:max(1, int(len(row)*prefix))] for row in batches)
     optimizer.zero_grad(set_to_none=True)
     dist.barrier()
     _synchronize(device)
@@ -120,7 +127,9 @@ def train_rerouted_step(topology, rank, model, optimizer, pp_group, owner_groups
         start = time.monotonic()
     incoming, graphs, losses, consumed = {}, {}, {}, []
     trace, communication = [], []
-    for round_id, operations in enumerate(execution_rounds(topology)):
+    rounds = (execution_rounds(topology) if prefix is None else
+              route_rounds(topology.pp_size, tuple(map(len, batches)), topology.task_rank))
+    for round_id, operations in enumerate(rounds):
         outgoing = {}
         for op in operations:
             p, s, mb, kind = op.key
@@ -194,6 +203,8 @@ def train_rerouted_step(topology, rank, model, optimizer, pp_group, owner_groups
         dist.barrier()
     if incoming or graphs:
         raise RuntimeError("routing left in-flight tensors or autograd graphs")
+    if prefix is not None:
+        return len(batches[topology.location(rank)[0]])
     if origin is not None:
         pipeline_s = time.monotonic() - start
     count = sum(len(batches[p][mb]) for p, mb in losses)

@@ -33,6 +33,8 @@ class QwenConfig:
     # A cache path is operational; the digest identifies its contents.
     cache_digest: str = ""
     family: str = field(default="qwen3", init=False)
+    chain: bool = False
+    sample_cycle: int = 0
 
 
 class Attention(nn.Module):

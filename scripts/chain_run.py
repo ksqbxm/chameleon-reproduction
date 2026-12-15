@@ -1,5 +1,6 @@
-"""Launch Chameleon on zz-login02 in existing Slurm allocations, one chain per step."""
+"""Launch each chain inside explicitly selected Slurm allocations on zz-login02."""
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -17,7 +18,47 @@ sys.path.insert(0, str(REPO / "src"))
 from chameleon.chain_data import sha, verify_cache
 from chameleon.chain_faults import GROUPS, load_stream, scale_config
 from chameleon.eval_io import read, save
-from chameleon.eval_preflight import select_idle
+from chameleon.chain_slurm import select_nodes
+from launch_chain import launch
+
+
+def estimated_minutes(name, world):
+    if name in ("smoke", "t0"):
+        return 45 if name == "smoke" else 20
+    a, b = {64: (65, 55), 128: (90, 65), 256: (140, 100)}[world]
+    return a if name.startswith("A-") else b
+
+
+def replace_text(path, content):
+    # The container may own the report. Replace it in the login-owned directory.
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False) as f:
+        f.write(content)
+    Path(f.name).replace(path)
+
+
+def record_placement(root, run, placement, history):
+    nodes = run["nodes"]
+    path = root / "provenance.json"
+    data = read(path) if path.exists() else {k: run[k] for k in ("commit", "jobid", "nodes")}
+    data.update(slurm=placement, estimate_minutes=run["estimate_minutes"], margin_minutes=run["margin_minutes"])
+    notes = ["## Slurm 节点组合", "", f"本次使用 {len(nodes)} 个节点，作业 `{run['jobid']}`。"]
+    if not history:
+        notes.append("同规模首次运行，尚无对照节点。")
+    for key, label in (("baseline", "同规模基准"), ("previous", "上次成功运行")):
+        if key not in history:
+            continue
+        reference = history[key]
+        old = reference["nodes"]
+        changed = nodes != old
+        data[key] = dict(reference, nodes_changed=changed)
+        notes.append(f"与{label} `{reference['run']}` 相比，节点组合{'有变化' if changed else '相同'}。")
+        if changed:
+            notes.append(f"新增 {', '.join(sorted(set(nodes)-set(old)))}，"
+                         f"移出 {', '.join(sorted(set(old)-set(nodes)))}。")
+    replace_text(path, json.dumps(data, ensure_ascii=False))
+    report = root / "report.md"
+    if report.exists():
+        replace_text(report, report.read_text(encoding="utf-8") + "\n" + "\n".join(notes) + "\n")
 
 
 def check_checkout(expected):
@@ -83,15 +124,27 @@ def complete(suite, name, commit):
             and sidecar.read_text(encoding="ascii").split() == [receipt["sha256"], archive.name])
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("smoke", "t0", "primary", "errorbars"), nargs="?")
     parser.add_argument("--world-size", type=int, choices=GROUPS, help="default 256, omit for smoke")
     parser.add_argument("--only", help="one stream at the selected world size")
     parser.add_argument("--expect-sha", required=True)
-    parser.add_argument("--jobid", type=int)
+    jobs = parser.add_mutually_exclusive_group(required=True)
+    jobs.add_argument("--jobid", help="one existing Slurm allocation")
+    jobs.add_argument("--jobids", help="comma-separated existing allocations in priority order")
+    parser.add_argument("--estimate-minutes", type=int, help="override the estimate for each individual run")
+    parser.add_argument("--margin-minutes", type=int, default=30)
+    parser.add_argument("--split-smoke", action="store_true", help="one smoke node from each of two jobs")
     parser.add_argument("--resume", type=Path, help="existing suite directory printed by a previous launch")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    args.jobids = [args.jobid] if args.jobid is not None else args.jobids.split(",")
+    if len(set(args.jobids)) != len(args.jobids) or any(not re.fullmatch("[1-9][0-9]*", j) for j in args.jobids):
+        parser.error("specify distinct positive numeric job IDs")
+    if args.split_smoke and (args.action != "smoke" or len(args.jobids) != 2):
+        parser.error("--split-smoke requires smoke --jobids J1,J2")
+    if args.margin_minutes < 0 or (args.estimate_minutes is not None and args.estimate_minutes <= 0):
+        parser.error("estimate must be positive and margin nonnegative")
     action = args.action or "primary"
     if action == "smoke" and args.world_size:
         parser.error("smoke always uses 16 ranks, omit --world-size")
@@ -105,8 +158,13 @@ def main():
         if args.only not in eligible:
             parser.error("--only must belong to the selected world size and group")
         cases = (args.only,)
+    return args, world, cases
+
+
+def main():
+    args, world, cases = parse_args()
     if socket.gethostname().split(".")[0] != "zz-login02" or not os.environ.get("TMUX"):
-        parser.error("start the runner inside tmux on zz-login02")
+        raise SystemExit("start the runner inside tmux on zz-login02")
     check_checkout(args.expect_sha)
     check_space()
     cfg = scale_config(read(REPO / "configs/chain_14b.json"), world)
@@ -118,11 +176,11 @@ def main():
     if args.resume:
         suite = args.resume.resolve()
         if suite.parent != RUNS.resolve() or not suite.name.startswith("chameleon-chain-"):
-            parser.error("--resume must reference a Chameleon suite")
+            raise ValueError("--resume must reference a Chameleon suite")
         previous = read(suite / "suite.json")
         if (previous["commit"] != args.expect_sha or previous["world_size"] != world
                 or not set(cases) <= set(previous["cases"])):
-            parser.error("--resume requires the same commit, world size and original cases")
+            raise ValueError("--resume requires the same commit, world size and original cases")
     else:
         suite = Path(tempfile.mkdtemp(dir=RUNS, prefix=f"chameleon-chain-w{world}-")).resolve()
         save(suite / "suite.json", dict(commit=args.expect_sha, world_size=world, cases=cases))
@@ -132,7 +190,8 @@ def main():
         print("All selected archives already verified")
         return
     receipt = verify_cache(cfg)
-    job, hosts = str(args.jobid) if args.jobid else None, None
+    history_path = RUNS / f"chameleon-placement-w{world}.json"
+    history = read(history_path) if history_path.exists() else {}
     for i, name in enumerate(pending):
         if i:
             time.sleep(15)
@@ -144,25 +203,29 @@ def main():
             (root / directory).mkdir()
         run = cfg.copy()
         write_sequence(root, name, run)
-        job, nodes, _ = select_idle(root, world // 8, job, hosts)
-        hosts = ",".join(nodes)
-        print("PLACEMENT", job, hosts, flush=True)
-        run.update(jobid=job, nodes=nodes)
+        estimate = args.estimate_minutes or estimated_minutes(name, world)
+        print(f"{name} needs {world//8} nodes for {estimate} + {args.margin_minutes} min", flush=True)
+        placement = select_nodes(root, args.jobids, world // 8, (estimate + args.margin_minutes)*60,
+                                 history.get("baseline", {}).get("nodes", []), args.split_smoke,
+                                 fallback=history.get("previous", {}).get("nodes", []))
+        jobs = [j for j in args.jobids if any(row["jobid"] == j for row in placement.values())]
+        run.update(jobid=",".join(jobs), nodes=list(placement), estimate_minutes=estimate,
+                   margin_minutes=args.margin_minutes)
         save(root / "config.json", run)
         save(root / "measurements/shared_samples.json", receipt)
-        cmd = [sys.executable, "-B", str(REPO / "scripts/launch_chain.py"),
-               "--config", str(root / "config.json"), "--jobid", job, "--nodelist", hosts,
-               "--image", cfg["image"], "--cache-dir", cfg["cache"], "--output-dir", str(root),
-               "--timeout-s", "900"]
         try:
-            subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL)
+            launch(root, run, placement)
             report = read(root / "chain_summary.json")
             if (report["status"] != "ok" or report["sequence_id"] != name or report["world_size"] != world
                     or len(report["faults"]) != len(run["events"])
-                    or report["sequence_sha256"] != run["sequence_sha256"]):
+                    or report["sequence_sha256"] != run["sequence_sha256"]
+                    or not (root / "provenance.json").is_file()):
                 raise RuntimeError(report.get("failure_reason", "incomplete measurement"))
         finally:
-            checksum, names = archive_run(root)
+            try:
+                record_placement(root, run, placement, history)
+            finally:
+                checksum, names = archive_run(root)
         required = ["config.json", "sequence.json", "measurements/events.jsonl",
                     "measurements/shared_samples.json", "measurements/decision_table.json",
                     "chain_summary.json", "faults.csv", "report.md", "provenance.json"]
@@ -171,6 +234,10 @@ def main():
         missing = [path for path in required if f"{root.name}/{path}" not in names]
         if missing:
             raise ValueError(f"archive missing evidence {missing}")
+        history["previous"] = dict(run=root.name, nodes=run["nodes"])
+        if name == "t0" or "baseline" not in history:
+            history["baseline"] = history["previous"]
+        replace_text(history_path, json.dumps(history))
         save(suite / f"{name}.done.json", dict(commit=args.expect_sha, run=root.name, sha256=checksum))
         print(name.upper(), "OK", flush=True)
 

@@ -1,6 +1,8 @@
 # Chameleon 14B 分段链运行单
 
-在 zz-login02 上使用已经同步过交付提交的本地 Git 仓库和已有的 RUNNING 分配。将所有 `FULL_SHA` 换成交付的完整 40 位 SHA。可在每次启动命令末尾加 `--jobid 具体编号`。省略时选择节点数足够的最大分配，先用 check_idle.py 实测，再选空闲节点。只启动 step，标准输入接 /dev/null，绝不取消共享作业。
+在 `zz-login02` 从已通过 Git bundle 同步交付提交的本地仓库启动，无需连接 GitHub。将所有 `FULL_SHA` 换成交付的完整 40 位 SHA，将 `J1`、`J2` 换成当前用户已有的 Slurm 作业号。所有实验都在 tmux 内执行。
+
+每条命令必须且只能指定一种作业参数。单作业用 `--jobid J1`，多作业用 `--jobids J1,J2`。列表用英文逗号分隔，不加空格，按优先顺序列出不同的作业号。除强制跨作业冒烟外，可按需增减列表中的作业或改用单作业。启动器仅使用显式指定的分配。
 
 ## 1. 独立工作树与两节点冒烟
 
@@ -14,26 +16,50 @@ tmux new-session -s chameleon-chain -c /public/home/qianyj1/harry/lxh/e2e_runs/c
 
 以下命令在该 tmux 窗口按阶段运行。重新连接使用 `tmux attach -t chameleon-chain`。每项均复查完整 SHA 和工作区干净，启动前只读验签共享缓存。写入大文件前检查至少有 30 GB 可用。
 
+**跨作业冒烟**用以下命令。`--split-smoke` 仅适用于 `smoke`，必须指定恰好两个作业，强制每个作业各提供一个不同的空闲节点。两者默认各需至少 75 分钟余时。任一作业无法提供节点时停止。核对终端的两条 `NODE` 记录分别对应两个作业，物理 rank 范围为 0–7 和 8–15。
+
 ```bash
-python3 -B scripts/chain_run.py smoke --expect-sha FULL_SHA
+python3 -B scripts/chain_run.py smoke --jobids J1,J2 --split-smoke --expect-sha FULL_SHA
 ```
 
-8 层，TP1×PP8×DP2，GBS256。提交 20 步后注入第一次单卡故障，首个窗口结束后注入第二次。两次均按上次已提交布局的活动物理卡映射。两次恢复、后续提交及归档校验成功后应看到 `SMOKE OK`。预计 12–25 分钟，另计启动、校准和预计算。
+**单作业兼容命令**适用于一个作业可提供两个空闲节点的情形。此命令只验证单作业路径。
+
+```bash
+python3 -B scripts/chain_run.py smoke --jobid J1 --expect-sha FULL_SHA
+```
+
+8 层，TP1×PP8×DP2，GBS256。提交 20 步后注入第一次单卡故障，首个窗口结束后注入第二次。两次均按上次已提交布局的活动物理卡映射。两次恢复、后续提交及归档校验成功后应看到 `SMOKE OK`。训练预计 12–25 分钟，含启动、校准和预计算的调度估值为 45 分钟。
 
 冒烟和正式链共用 SOFT 提交 `5358fc663b423f0dee5a85ab2128abdc1b8bc2c0` 的 v2 随机流。启动器在首个 Slurm step 前校验 `configs/faults/v2/SHA256SUMS` 和所选流。每次故障按当前活动物理卡映射同一个选择值，因此不同系统的目标卡号可能不同。
 
 各规模的 t0 均为 20 步无故障训练。从 `chain_summary.json` 读取 `t0.first_batch_sha256` 和 `t0.steps_2_20_s`，供离线对比。主链无需提供 t0 凭据。每步的 `learning_rate` 为该次优化器更新实际使用的值。
 
-每条正式链从 TP1×PP32 开始，每副本 128 个微批。使用本次分配的原生 14B TP1 实测输入，标定和预计算分别计时。组内固定同一分配及节点，两项间隔至少 15 秒。
+### 余时和选点
+
+每项启动前，入选作业必须为 `RUNNING`，且各自余时至少为该项预计耗时加安全余量。下表均为保守的单项调度估值，单位为分钟。可用 `--estimate-minutes` 覆盖单项估值，取整数且至少为 1。用 `--margin-minutes` 调整余量，取非负整数，默认 30。组内各条链分别检查余时。
+
+| 项目 | 默认估值 | 默认最低余时 |
+|---|---:|---:|
+| 两节点冒烟 | 45 | 75 |
+| 任一规模 t0 | 20 | 50 |
+| 64 卡 A / B | 65 / 55 | 95 / 85 |
+| 128 卡 A / B | 90 / 65 | 120 / 95 |
+| 256 卡 A / B | 140 / 100 | 170 / 130 |
+
+每项都对各合格作业分别启动一次 `check_idle.py` 探测，实测后排除坏节点。脚本按规模记住最近一次成功的 t0 节点组（没有 t0 时用首次成功的节点组）和上次成功的组合。跨命令复用也只限本次显式指定且通过检查的作业中仍空闲的节点，无需额外参数。
+
+优先复用同规模的节点组。无法整组复用时，按列表顺序先取满当前作业可用的空闲节点，再从后续作业补足。节点去重后按主机名排序，每节点连续分配 8 个物理 rank。节点不足时停止。
+
+每个入选作业各起一个训练 step，共用同一个 TCP 会合端点，所有 `srun` 的标准输入接 `/dev/null`。每条正式链从 TP1×PP32 开始，每副本 128 个微批。使用本次节点上的原生 14B TP1 实测输入，标定和预计算分别计时。组内两项间隔至少 15 秒。
 
 ## 2. 64 卡，8 节点
 
 DP2，GBS256，式 8 的 D 为 2400 秒，学习率衰减 92 步。先跑 t0，随后依次运行 A-11-w64、B-11-w64。
 
 ```bash
-python3 -B scripts/chain_run.py t0 --world-size 64 --expect-sha FULL_SHA &&
+python3 -B scripts/chain_run.py t0 --world-size 64 --jobids J1,J2 --expect-sha FULL_SHA &&
 sleep 15 &&
-python3 -B scripts/chain_run.py primary --world-size 64 --expect-sha FULL_SHA
+python3 -B scripts/chain_run.py primary --world-size 64 --jobids J1,J2 --expect-sha FULL_SHA
 ```
 
 ## 3. 128 卡，16 节点
@@ -41,9 +67,9 @@ python3 -B scripts/chain_run.py primary --world-size 64 --expect-sha FULL_SHA
 DP4，GBS512，D 为 1200 秒，学习率衰减 164 步。先跑 t0，随后依次运行 A-11-w128、B-11-w128。
 
 ```bash
-python3 -B scripts/chain_run.py t0 --world-size 128 --expect-sha FULL_SHA &&
+python3 -B scripts/chain_run.py t0 --world-size 128 --jobids J1,J2 --expect-sha FULL_SHA &&
 sleep 15 &&
-python3 -B scripts/chain_run.py primary --world-size 128 --expect-sha FULL_SHA
+python3 -B scripts/chain_run.py primary --world-size 128 --jobids J1,J2 --expect-sha FULL_SHA
 ```
 
 ## 4. 256 卡第一组，32 节点
@@ -51,17 +77,17 @@ python3 -B scripts/chain_run.py primary --world-size 128 --expect-sha FULL_SHA
 DP8，GBS1024，D 为 600 秒，学习率衰减 308 步。先跑 t0，随后依次运行 A-11、B-11。
 
 ```bash
-python3 -B scripts/chain_run.py t0 --world-size 256 --expect-sha FULL_SHA &&
+python3 -B scripts/chain_run.py t0 --world-size 256 --jobids J1,J2 --expect-sha FULL_SHA &&
 sleep 15 &&
-python3 -B scripts/chain_run.py primary --world-size 256 --expect-sha FULL_SHA
+python3 -B scripts/chain_run.py primary --world-size 256 --jobids J1,J2 --expect-sha FULL_SHA
 ```
 
 ## 5. 256 卡第二组，32 节点
 
-第二组为 A-22、A-33，按需补跑，可以使用另一次 32 节点分配。
+第二组为 A-22、A-33，按需补跑。可重新指定合计能提供 32 个空闲节点的作业列表。
 
 ```bash
-python3 -B scripts/chain_run.py errorbars --world-size 256 --expect-sha FULL_SHA
+python3 -B scripts/chain_run.py errorbars --world-size 256 --jobids J1,J2 --expect-sha FULL_SHA
 ```
 
 ## 6. 单条运行、续跑和交接
@@ -69,14 +95,16 @@ python3 -B scripts/chain_run.py errorbars --world-size 256 --expect-sha FULL_SHA
 单条运行时同时指定对应规模和链名。恢复整组时沿用原提交、规模和分组，将 `SUITE_DIR` 换成该组之前打印的 `SUITE` 目录。
 
 ```bash
-python3 -B scripts/chain_run.py --only B-11-w64 --world-size 64 --expect-sha FULL_SHA
-python3 -B scripts/chain_run.py primary --world-size 64 --resume SUITE_DIR --expect-sha FULL_SHA
+python3 -B scripts/chain_run.py --only B-11-w64 --world-size 64 --jobids J1,J2 --expect-sha FULL_SHA
+python3 -B scripts/chain_run.py primary --world-size 64 --resume SUITE_DIR --jobids J1,J2 --expect-sha FULL_SHA
 ```
 
-每项在 `/public/home/qianyj1/harry/lxh/e2e_runs/chameleon-chain-…/` 下独立建目录，输出 `chain_summary.json`、`measurements/events.jsonl`、`faults.csv`、`report.md`、配置、序列和来源信息。每项结束即生成同名 tar.gz 和 SHA-256，启动脚本自动复核。可在 `SUITE` 目录中单独复核交接文件。
+每项在 `/public/home/qianyj1/harry/lxh/e2e_runs/chameleon-chain-…/` 下独立建目录，输出 `chain_summary.json`、`measurements/events.jsonl`、`faults.csv`、`report.md`、配置和序列。`provenance.json` 记录每个节点的 `jobid`、`step_id` 和作业余时，`report.md` 标明节点组合变化。每项结束即生成同名 tar.gz 和 SHA-256，启动脚本自动复核。可在 `SUITE` 目录中单独复核交接文件。
 
 ```bash
 sha256sum -c *.tar.gz.sha256
 ```
 
 续跑仅跳过已有成功标记且归档校验通过的项。未完成的链在新目录从头运行，不拼接，不删除原目录。迁移、校准、预热或流水线 P2P 卡住或超时时立即停下并报告，保留 `RUN/logs/` 和原始记录，不继续补跑。
+
+异常清理时只取消已确认属于本次运行的 `jobid.step_id`。无法确认归属时只终止本次启动的 `srun` 进程。任何情况下都不取消整个共享作业。

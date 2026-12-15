@@ -30,7 +30,7 @@ def idle_nodes(output, expected, count):
         raise ValueError("check_idle did not report the selected allocation exactly once")
     # Keep the full live probe as evidence before applying the known exclusion.
     idle = sorted(node for node in states if states[node] == "TRUE_IDLE" and node != "a14r4n15")
-    if len(idle) < count:
+    if count is not None and len(idle) < count:
         raise ValueError(f"only {len(idle)} eligible idle nodes; need {count}")
     return idle[:count]
 

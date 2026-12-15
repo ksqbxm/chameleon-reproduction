@@ -1,12 +1,16 @@
-"""Start one owned container per preflighted node in an existing Slurm allocation."""
+"""Run one Slurm step per selected allocation, one owned container per node."""
 import argparse
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+import hmac
 import ipaddress
 import os
 from pathlib import Path
+import re
 import secrets
 import signal
 import subprocess
 import sys
+import time
 
 
 SCRIPT = Path(__file__).resolve()
@@ -26,35 +30,137 @@ ENV = dict(
 )
 
 
-def launch(args, hosts):
-    out = args.output_dir
-    if (not args.jobid.isdecimal() or len(set(hosts)) != len(hosts) or not all(hosts)
-            or not out.is_absolute() or not args.cache_dir.is_absolute()
-            or args.config.parent != out or not args.config.is_file()
-            or not all((out / name).is_dir() for name in ("logs", "control"))):
-        raise ValueError("expected precreated output, config and explicit allocation hosts")
-    srun = ["srun", "--jobid=" + args.jobid, "--overlap", "--kill-on-bad-exit=1"]
-    ip = subprocess.check_output(
-        [*srun, "-N1", "-n1", "-w", hosts[0], "ip", "-4", "-o", "addr", "show", ENV["GLOO_SOCKET_IFNAME"]],
-        text=True, stdin=subprocess.DEVNULL)
-    head = str(ipaddress.IPv4Interface(ip.split("inet ", 1)[1].split()[0]).ip)
-    command = [*srun, "--export=ALL", "-w", args.nodelist, "-N", str(len(hosts)), "-n", str(len(hosts)),
-               "--ntasks-per-node=1", "python3", "-B", str(SCRIPT), *sys.argv[1:], "--node", head]
-    # Keep the step-specific key out of process arguments, files and launch logs.
-    env = dict(os.environ, CHAMELEON_CHAIN_KEY=secrets.token_hex(32))
-    with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL) as step:
-        previous = signal.signal(signal.SIGTERM, lambda *_: step.terminate())
+def probe(script):
+    # Capture the fabric IP in the idle probe, without a separate srun for the head.
+    subprocess.run([sys.executable, script], stdin=subprocess.DEVNULL, check=True)
+    ip = subprocess.check_output(["ip", "-4", "-o", "addr", "show", ENV["GLOO_SOCKET_IFNAME"]],
+                                 text=True, stdin=subprocess.DEVNULL)
+    address = ipaddress.IPv4Interface(ip.split("inet ", 1)[1].split()[0]).ip
+    print("CHAMELEON_IP", os.environ["SLURMD_NODENAME"], address, flush=True)
+
+
+def step_receipt(key, host, job, step_id):
+    message = f"CHAMELEON_STEP {host} {job} {step_id}"
+    return message + " " + hmac.digest(key.encode(), message.encode(), "sha256").hex()
+
+
+def watch(proc, job, nodes, key, confirmed):
+    # Only trust the wrapper on this srun's own pipe. Never query all steps of a shared job.
+    with proc.stdout:
+        for line in proc.stdout:
+            if not line.startswith("CHAMELEON_STEP "):
+                print(line, end="", flush=True)
+                continue
+            _, host, owner, step_id, _ = line.split()
+            if (host not in nodes or job != owner or not re.fullmatch("[0-9]+", step_id)
+                    or job in confirmed
+                    or not hmac.compare_digest(line.strip(), step_receipt(key, host, job, step_id))):
+                raise ValueError(f"invalid step receipt for job {job}")
+            confirmed[job] = step_id
+            print(f"STEP {job}.{step_id} {','.join(nodes)}", flush=True)
+    code = proc.wait()
+    if code or job not in confirmed:
+        raise RuntimeError(f"srun {job}.{confirmed.get(job, '?')} exited {code}, check node logs")
+
+
+def cancel_running(processes, confirmed):
+    # Another step can fail before a peer has even been allocated a step number.
+    deadline = time.monotonic() + 2
+    while any(p.poll() is None and j not in confirmed for j, p in processes.items()) and time.monotonic() < deadline:
+        time.sleep(.05)
+    for job, proc in processes.items():
+        if proc.poll() is not None:
+            continue
+        target = f"{job}.{confirmed.get(job, '')}"
+        if re.fullmatch(r"[1-9][0-9]*\.[0-9]+", target):
+            try:
+                subprocess.run(["scancel", "--signal=TERM", target], stdin=subprocess.DEVNULL, check=True, timeout=10)
+                continue
+            except (OSError, subprocess.SubprocessError) as error:
+                print(f"Cannot cancel {target}: {error}", file=sys.stderr)
+        proc.terminate()
+    # Slurm TERM lets the node-local trap clean only the container it owns.
+    deadline = time.monotonic() + 30
+    for proc in processes.values():
         try:
-            return step.wait()
-        finally:
-            if step.poll() is None:
-                step.terminate()
-            signal.signal(signal.SIGTERM, previous)
+            proc.wait(timeout=max(0, deadline-time.monotonic()))
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+def launch(root, cfg, placement):
+    hosts = cfg["nodes"]
+    if (not hosts or hosts != sorted(placement) or len(hosts)*8 != cfg["world_size"]
+            or not root.is_absolute() or not Path(cfg["cache"]).is_absolute()
+            or not (root / "config.json").is_file()):
+        raise ValueError("expected preflighted nodes and absolute paths")
+    head = str(ipaddress.IPv4Address(placement[hosts[0]]["ip"]))
+    groups = {}
+    for host in hosts:
+        groups.setdefault(placement[host]["jobid"], []).append(host)
+    key = secrets.token_hex(32)
+    env = dict(os.environ, CHAMELEON_CHAIN_KEY=key)
+    processes, confirmed = {}, {}
+    interrupted = False
+
+    def stop(*_):
+        nonlocal interrupted
+        interrupted = True
+
+    signals = [signal.SIGTERM, signal.SIGINT]
+    if hasattr(signal, "SIGHUP"):
+        signals.append(signal.SIGHUP)
+    previous = {sig: signal.signal(sig, stop) for sig in signals}
+    try:
+        with ThreadPoolExecutor(max_workers=len(groups)) as pool:
+            pending = set()
+            try:
+                deadline = time.monotonic() + 900
+                for job, nodes in groups.items():
+                    if interrupted:
+                        raise InterruptedError("chain launch interrupted")
+                    command = ["srun", "--jobid=" + job, "--nodelist=" + ",".join(nodes),
+                               "--overlap", "--kill-on-bad-exit=1", "--export=ALL",
+                               "-N", str(len(nodes)), "-n", str(len(nodes)), "--ntasks-per-node=1",
+                               "python3", "-B", str(SCRIPT), "--jobid", job, "--node", head,
+                               "--nodelist", ",".join(hosts), "--config", str(root / "config.json"),
+                               "--output-dir", str(root), "--image", cfg["image"], "--cache-dir", cfg["cache"]]
+                    proc = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, start_new_session=True,
+                                            stdout=subprocess.PIPE, text=True, errors="replace")
+                    processes[job] = proc
+                    pending.add(pool.submit(watch, proc, job, nodes, key, confirmed))
+                while pending:
+                    done, pending = wait(pending, timeout=.25, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        future.result()
+                    if interrupted:
+                        raise InterruptedError("chain launch interrupted")
+                    if len(confirmed) < len(groups) and time.monotonic() >= deadline:
+                        raise TimeoutError("Slurm step registration timed out")
+            except BaseException:
+                cancel_running(processes, confirmed)
+                raise
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        for row in placement.values():
+            row["step_id"] = confirmed.get(row["jobid"])
 
 
 def on_node(args, hosts):
     host = os.environ["SLURMD_NODENAME"]
     index = hosts.index(host)
+    job = os.environ["SLURM_JOB_ID"]
+    step_id = os.environ.get("SLURM_STEP_ID") or os.environ.get("SLURM_STEPID", "")
+    if job != args.jobid or not re.fullmatch("[0-9]+", step_id):
+        raise ValueError(f"unexpected step {job}.{step_id} on {host}")
+    if os.environ["SLURM_PROCID"] == "0":
+        print(step_receipt(os.environ["CHAMELEON_CHAIN_KEY"], host, job, step_id), flush=True)
     out, cache = args.output_dir, args.cache_dir
     settings = dict(ENV, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO / "src"),
                     CHAMELEON_EVAL_MODE="chain", CHAMELEON_SKIP_CONTAINER_CHECK="1",
@@ -108,6 +214,8 @@ def in_container(args):
 
 
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--probe":
+        return probe(sys.argv[2])
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--jobid", required=True)
@@ -116,15 +224,13 @@ def main():
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--cache-dir", type=Path, required=True)
     parser.add_argument("--timeout-s", type=int, default=900)
-    parser.add_argument("--node", help=argparse.SUPPRESS)
+    parser.add_argument("--node", required=True, help=argparse.SUPPRESS)
     parser.add_argument("--container", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     hosts = args.nodelist.split(",")
     if args.container:
         return in_container(args)
-    if args.node:
-        return on_node(args, hosts)
-    return launch(args, hosts)
+    return on_node(args, hosts)
 
 
 if __name__ == "__main__":

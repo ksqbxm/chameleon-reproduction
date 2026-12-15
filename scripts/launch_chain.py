@@ -103,6 +103,7 @@ def launch(root, cfg, placement):
     groups = {}
     for host in hosts:
         groups.setdefault(placement[host]["jobid"], []).append(host)
+    cross_job_smoke = cfg.get("sequence_id") == "smoke" and len(groups) == 2
     key = secrets.token_hex(32)
     env = dict(os.environ, CHAMELEON_CHAIN_KEY=key)
     processes, confirmed = {}, {}
@@ -130,6 +131,8 @@ def launch(root, cfg, placement):
                                "python3", "-B", str(SCRIPT), "--jobid", job, "--node", head,
                                "--nodelist", ",".join(hosts), "--config", str(root / "config.json"),
                                "--output-dir", str(root), "--image", cfg["image"], "--cache-dir", cfg["cache"]]
+                    if cross_job_smoke:
+                        command.append("--cross-job-smoke")
                     proc = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, start_new_session=True,
                                             stdout=subprocess.PIPE, text=True, errors="replace")
                     processes[job] = proc
@@ -184,6 +187,12 @@ def in_container(args):
     os.umask(0o022)
     index = int(os.environ["CHAMELEON_NODE_INDEX"])
     logs = args.output_dir / "logs"
+    if args.cross_job_smoke:
+        # The probe inherits this exact container's NU/NCCL settings and releases
+        # all GPU contexts before the training agent starts.
+        subprocess.run([sys.executable, "-B", str(SCRIPT.with_name("cross_job_smoke.py")),
+                        str(logs / "cross-job-nccl.log")],
+                       stdin=subprocess.DEVNULL, check=True, timeout=300)
     agent = [sys.executable, "-B", "-m", "chameleon.cluster", "--controller", args.node + ":0",
              "--artifact-dir", str(args.output_dir / "control"), "--timeout-s", str(args.timeout_s)]
     with (logs / f"agent-{index}.log").open("w") as stream:
@@ -225,6 +234,7 @@ def main():
     parser.add_argument("--cache-dir", type=Path, required=True)
     parser.add_argument("--timeout-s", type=int, default=900)
     parser.add_argument("--node", required=True, help=argparse.SUPPRESS)
+    parser.add_argument("--cross-job-smoke", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--container", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     hosts = args.nodelist.split(",")

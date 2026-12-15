@@ -203,7 +203,8 @@ def main():
             (root / directory).mkdir()
         run = cfg.copy()
         write_sequence(root, name, run)
-        estimate = args.estimate_minutes or estimated_minutes(name, world)
+        probe_minutes = 2 if name == "smoke" and len(args.jobids) > 1 else 0
+        estimate = args.estimate_minutes or (estimated_minutes(name, world) + probe_minutes)
         print(f"{name} needs {world//8} nodes for {estimate} + {args.margin_minutes} min", flush=True)
         placement = select_nodes(root, args.jobids, world // 8, (estimate + args.margin_minutes)*60,
                                  history.get("baseline", {}).get("nodes", []), args.split_smoke,
@@ -231,6 +232,9 @@ def main():
                     "chain_summary.json", "faults.csv", "report.md", "provenance.json"]
         if run["events"]:
             required.append("calibration/profile.json")
+        cross_job_smoke = name == "smoke" and len(jobs) == 2
+        if cross_job_smoke:
+            required.append("logs/cross-job-nccl.log")
         missing = [path for path in required if f"{root.name}/{path}" not in names]
         if missing:
             raise ValueError(f"archive missing evidence {missing}")
@@ -240,6 +244,8 @@ def main():
         replace_text(history_path, json.dumps(history))
         save(suite / f"{name}.done.json", dict(commit=args.expect_sha, run=root.name, sha256=checksum))
         print(name.upper(), "OK", flush=True)
+        if cross_job_smoke:
+            print("Verified cross-job smoke", flush=True)
 
 
 if __name__ == "__main__":

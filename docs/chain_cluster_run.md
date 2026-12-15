@@ -16,11 +16,15 @@ tmux new-session -s chameleon-chain -c /public/home/qianyj1/harry/lxh/e2e_runs/c
 
 以下命令在该 tmux 窗口按阶段运行。重新连接使用 `tmux attach -t chameleon-chain`。每项均复查完整 SHA 和工作区干净，启动前只读验签共享缓存。写入大文件前检查至少有 30 GB 可用。
 
-**跨作业冒烟**用以下命令。`--split-smoke` 仅适用于 `smoke`，必须指定恰好两个作业，强制每个作业各提供一个不同的空闲节点。两者默认各需至少 75 分钟余时。任一作业无法提供节点时停止。核对终端的两条 `NODE` 记录分别对应两个作业，物理 rank 范围为 0–7 和 8–15。
+**跨作业冒烟**用以下命令。`--split-smoke` 仅适用于 `smoke`，必须指定恰好两个作业，强制每个作业各提供一个不同的空闲节点。两者默认各需至少 77 分钟余时。任一作业无法提供节点时停止。核对终端的两条 `NODE` 记录分别对应两个作业，物理 rank 范围为 0–7 和 8–15。
 
 ```bash
 python3 -B scripts/chain_run.py smoke --jobids J1,J2 --split-smoke --expect-sha FULL_SHA
 ```
+
+冒烟实际跨两个作业时，训练前会在同一对镜像容器内先运行 16 卡 `torch.distributed` 通信检查，沿用正式链的 NU 环境和 NCCL 后端，预计增加 1–2 分钟。每卡输入全局 rank 加 1。先做一次全局求和，再用两个节点的本地 0 号卡做一次子组求和。每个参与者都校验结果。终端和 `logs/cross-job-nccl.log` 应显示 `world[16]` 的和为 136、`subgroup[0,8]` 的和为 10，以及两次 `rank0_elapsed_ms`。耗时按 rank 0 单次调用前后同步 GPU 计时，包含首次通信初始化。
+
+通信错误、数值错误或超时都会终止本次冒烟。两项通信校验、后续训练恢复和归档校验全部通过后，终端依次打印 `SMOKE OK` 和 `Verified cross-job smoke`。
 
 **单作业兼容命令**适用于一个作业可提供两个空闲节点的情形。此命令只验证单作业路径。
 
@@ -28,7 +32,7 @@ python3 -B scripts/chain_run.py smoke --jobids J1,J2 --split-smoke --expect-sha 
 python3 -B scripts/chain_run.py smoke --jobid J1 --expect-sha FULL_SHA
 ```
 
-8 层，TP1×PP8×DP2，GBS256。提交 20 步后注入第一次单卡故障，首个窗口结束后注入第二次。两次均按上次已提交布局的活动物理卡映射。两次恢复、后续提交及归档校验成功后应看到 `SMOKE OK`。训练预计 12–25 分钟，含启动、校准和预计算的调度估值为 45 分钟。
+8 层，TP1×PP8×DP2，GBS256。提交 20 步后注入第一次单卡故障，首个窗口结束后注入第二次。两次均按上次已提交布局的活动物理卡映射。两次恢复、后续提交及归档校验成功后应看到 `SMOKE OK`。训练预计 12–25 分钟，含启动、校准和预计算的单作业调度估值为 45 分钟。列出多个作业时另预留 2 分钟用于通信检查。
 
 冒烟和正式链共用 SOFT 提交 `5358fc663b423f0dee5a85ab2128abdc1b8bc2c0` 的 v2 随机流。启动器在首个 Slurm step 前校验 `configs/faults/v2/SHA256SUMS` 和所选流。每次故障按当前活动物理卡映射同一个选择值，因此不同系统的目标卡号可能不同。
 
@@ -40,7 +44,7 @@ python3 -B scripts/chain_run.py smoke --jobid J1 --expect-sha FULL_SHA
 
 | 项目 | 默认估值 | 默认最低余时 |
 |---|---:|---:|
-| 两节点冒烟 | 45 | 75 |
+| 两节点冒烟，单作业 / 多作业 | 45 / 47 | 75 / 77 |
 | 任一规模 t0 | 20 | 50 |
 | 64 卡 A / B | 65 / 55 | 95 / 85 |
 | 128 卡 A / B | 90 / 65 | 120 / 95 |

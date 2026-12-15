@@ -126,6 +126,35 @@ class ChainSelection(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.choose(split=True)
 
+    def test_split_smoke_success_marker_requires_archived_gpu_check(self):
+        self.status["20"] = "RUNNING|01:17:00"
+        argv = ["chain_run.py", "smoke", "--jobids", "10,20", "--split-smoke", "--expect-sha", "a"*40]
+
+        def launch(root, run, placement):
+            self.assertEqual(run["estimate_minutes"], 47)
+            chain_run.save(root / "provenance.json", {})
+            chain_run.save(root / "chain_summary.json",
+                           dict(status="ok", sequence_id="smoke", world_size=16,
+                                sequence_sha256=run["sequence_sha256"], faults=run["events"]))
+            for path in ("report.md", "faults.csv", "measurements/decision_table.json",
+                         "measurements/events.jsonl", "calibration/profile.json"):
+                (root / path).touch()
+            if evidence:
+                (root / "logs/cross-job-nccl.log").write_text("world 136, pair 10")
+
+        with patch.multiple(chain_run, RUNS=self.root, check_checkout=lambda _: None,
+                            check_space=lambda: None, verify_cache=lambda _: {}, launch=launch), \
+                patch("socket.gethostname", return_value="zz-login02"), patch.dict(os.environ, TMUX="test"), \
+                patch("subprocess.run", side_effect=self.command), patch("subprocess.check_output", side_effect=self.expand), \
+                patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()) as output:
+            evidence = False
+            with self.assertRaisesRegex(ValueError, "cross-job-nccl.log"):
+                chain_run.main()
+            self.assertNotIn("Verified cross-job smoke", output.getvalue())
+            evidence = True
+            chain_run.main()
+            self.assertTrue(output.getvalue().endswith("SMOKE OK\nVerified cross-job smoke\n"))
+
     def test_32_nodes_reused_across_commands_and_change_archived(self):
         self.nodes = {"10": [f"z{i:02}" for i in range(1, 14)], "20": [f"a{i:02}" for i in range(1, 23)]}
         runs = []

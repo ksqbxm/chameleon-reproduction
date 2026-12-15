@@ -9,7 +9,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import launch_chain as launcher
+import cross_job_smoke as smoke
 
 
 class ChainLaunchTests(unittest.TestCase):
@@ -39,6 +41,7 @@ class ChainLaunchTests(unittest.TestCase):
         for call, job, subset in zip(self.popen.call_args_list, ("20", "10"), ("a,c", "b")):
             cmd = call.args[0]
             self.assertEqual(cmd[0], "srun")
+            self.assertNotIn("--cross-job-smoke", cmd)
             self.assertIn("--jobid=" + job, cmd)
             self.assertIn("--nodelist=" + subset, cmd)
             self.assertEqual(cmd[cmd.index("--node")+1], "10.0.0.1")
@@ -47,6 +50,29 @@ class ChainLaunchTests(unittest.TestCase):
             self.assertEqual(call.kwargs["stdin"], subprocess.DEVNULL)
         self.assertEqual([self.placement[h]["step_id"] for h in self.cfg["nodes"]], ["0", "7", "0"])
         self.cancel.assert_not_called()
+
+    def test_cross_job_probe_runs_in_both_containers_and_failure_blocks_agent(self):
+        self.cfg.update(sequence_id="smoke", nodes=["a", "b"], world_size=16)
+        del self.placement["c"]
+        self.popen.side_effect = [self.step("a", "20", "0"), self.step("b", "10", "7")]
+        launcher.launch(self.root, self.cfg, self.placement)
+        self.cancel.side_effect = subprocess.CalledProcessError(1, "cross_job_smoke.py")
+        for index, step in enumerate(self.popen.call_args_list):
+            cmd = step.args[0]
+            self.assertIn("--cross-job-smoke", cmd)
+            argv = cmd[cmd.index(str(launcher.SCRIPT)):] + ["--container"]
+            with patch.object(sys, "argv", argv), patch.object(launcher.os, "umask"), \
+                    patch.dict(launcher.os.environ, CHAMELEON_NODE_INDEX=str(index)), \
+                    self.assertRaises(subprocess.CalledProcessError):
+                launcher.main()
+            self.assertTrue(self.cancel.call_args.args[0][2].endswith("cross_job_smoke.py"))
+            self.assertTrue(self.cancel.call_args.kwargs["check"])
+            self.assertNotIn("env", self.cancel.call_args.kwargs)
+        self.assertEqual(self.popen.call_count, 2)
+        self.popen.side_effect = [self.step("a", "20", "1")]
+        self.placement["b"]["jobid"] = "20"
+        launcher.launch(self.root, self.cfg, self.placement)
+        self.assertNotIn("--cross-job-smoke", self.popen.call_args.args[0])
 
     def test_local_task_zero_on_second_job_uses_global_node_index(self):
         self.popen.side_effect = [self.step("a", "20", "0"), self.step("b", "10", "7")]
@@ -94,6 +120,45 @@ class ChainLaunchTests(unittest.TestCase):
                 launcher.cancel_running({"20": proc}, confirmed)
                 self.cancel.assert_not_called()
                 proc.terminate.assert_called_once_with()
+
+
+class CollectiveTests(unittest.TestCase):
+    def setUp(self):
+        self.torch = Mock()
+        self.dist = self.torch.distributed
+        self.log = Mock()
+        self.output = self.enterContext(patch.object(sys, "stdout", new_callable=StringIO))
+        self.enterContext(patch.dict(sys.modules, {"torch": self.torch, "torch.distributed": self.dist}))
+        self.enterContext(patch.object(smoke.cluster, "tcp_store"))
+
+    def test_all_ranks_validate_world_and_only_local_zero_reduce_in_pair(self):
+        for rank in range(16):
+            self.torch.reset_mock()
+            pair = rank in (0, 8)
+            self.torch.tensor.return_value.item.side_effect = [136, 10] if pair else [136]
+            smoke.worker(rank % 8, rank // 8, "host", 30001, self.log)
+            self.torch.cuda.set_device.assert_called_once_with(rank % 8)
+            init = self.dist.init_process_group.call_args
+            self.assertEqual((init.args[0], init.kwargs["rank"], init.kwargs["world_size"]), ("nccl", rank, 16))
+            self.dist.new_group.assert_called_once_with(ranks=[0, 8], backend="nccl", timeout=smoke.TIMEOUT)
+            groups = [call.kwargs["group"] for call in self.dist.all_reduce.call_args_list]
+            self.assertEqual(groups, [None, self.dist.new_group.return_value] if pair else [None])
+            self.assertEqual(self.torch.cuda.synchronize.call_count, 2 * len(groups))
+            for call in self.torch.tensor.call_args_list:
+                self.assertEqual(call.args[0], [rank+1])
+                self.assertEqual(call.kwargs["device"], "cuda")
+            self.dist.destroy_process_group.assert_called_once()
+        self.log.write_text.assert_called_once()
+        self.assertEqual(self.log.write_text.call_args.args[0].count("rank0_elapsed_ms="), 2)
+        self.assertEqual(self.output.getvalue(), self.log.write_text.call_args.args[0])
+
+    def test_wrong_sum_fails_on_either_node_without_evidence(self):
+        for rank, sums in ((1, [135]), (8, [136, 9])):
+            self.torch.tensor.return_value.item.side_effect = sums
+            with self.assertRaisesRegex(RuntimeError, f"rank {rank}: expected"):
+                smoke.worker(rank % 8, rank // 8, "host", 30001, self.log)
+        self.assertEqual(self.dist.destroy_process_group.call_count, 2)
+        self.log.write_text.assert_not_called()
 
 
 if __name__ == "__main__":

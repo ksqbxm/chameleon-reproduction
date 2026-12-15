@@ -668,6 +668,7 @@ def _runtime_worker(topology, rank, device_kind, backend, dtype_name, store_spec
         mixed = getattr(topology.config, "family", None) == "qwen3"
         chain = getattr(topology.config, "chain", False)
         last_commit = None
+        recovering = False
         if mixed:
             from .qwen import QwenStage
             from .mixed_precision import MasterAdam
@@ -808,6 +809,7 @@ def _runtime_worker(topology, rank, device_kind, backend, dtype_name, store_spec
                 if chain:
                     dist.barrier()
                     _synchronize(device)
+                    recovering = True
                 _write_reply(connection, directory, old_rank, "set", old_identity,
                              barrier_s=time.monotonic()-barrier,
                              step_id=committed.committed_global_step, new_worker=asdict(identity),
@@ -823,13 +825,16 @@ def _runtime_worker(topology, rank, device_kind, backend, dtype_name, store_spec
             capture_path = (str(Path(directory) / f"step-{step_id}-rank-{rank}.pt")
                             if capture_state else None)
             if mixed:
-                if device.type=="cuda":
+                # The recovery interval includes the discarded prefix, installation and first replay.
+                if device.type=="cuda" and not recovering:
                     torch.cuda.reset_peak_memory_stats(device)
                 optimizer.committed_step = committed.committed_global_step
             compute_start = time.monotonic()
             report = _train_worker_step(topology, rank, model, optimizer, pp_group, owner_groups,
                                         committed, profiler, origin, capture_path)
             if chain:
+                recovering = False
+                report["learning_rate"] = optimizer.inner.param_groups[0]["lr"]
                 # Ordinary PP does not need a 256-rank trace on every commit.
                 if not rerouting and profiler is None:
                     for key in ("trace", "communication", "allreduces", "synchronization_rounds"):
@@ -1133,7 +1138,7 @@ class DistributedRuntime:
     def inject_prefix(self, failure, offset, reference):
         """Drain all logical pipelines, then retire victims under their physical IDs."""
         victims = self._failed_ranks(failure)
-        if 0 in victims or not 0 < offset < 1 or reference <= 0 or not self.topology.config.chain:
+        if 0 in victims or not 0 <= offset < 1 or reference <= 0 or not self.topology.config.chain:
             raise ValueError("invalid chain fault or clock victim")
         with self._abort_on_error():
             deadline = time.monotonic() + self.timeout_s

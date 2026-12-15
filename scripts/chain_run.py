@@ -15,11 +15,9 @@ REPO = Path(__file__).resolve().parents[1]
 RUNS = Path("/public/home/qianyj1/harry/lxh/e2e_runs")
 sys.path.insert(0, str(REPO / "src"))
 from chameleon.chain_data import sha, verify_cache
-from chameleon.chain_report import soft_first_batch
+from chameleon.chain_faults import GROUPS, load_stream, scale_config
 from chameleon.eval_io import read, save
 from chameleon.eval_preflight import select_idle
-
-GROUPS = {"primary": ("A-11", "B-11"), "errorbars": ("A-22", "A-33")}
 
 
 def check_checkout(expected):
@@ -34,35 +32,18 @@ def check_checkout(expected):
 
 def check_space():
     subprocess.run(["df", "-h", "/public/home/qianyj1"], check=True, stdin=subprocess.DEVNULL)
-    if shutil.disk_usage(RUNS).free < 200 * 10**9:
-        raise ValueError(f"need at least 200 GB free under {RUNS}")
+    if shutil.disk_usage(RUNS).free < 30 * 10**9:
+        raise ValueError(f"need at least 30 GB free under {RUNS}")
 
 
 def write_sequence(root, name, cfg):
     file = root / "sequence.json"
-    if name in cfg["faults"]:
-        shutil.copyfile(REPO / "configs/faults" / f"{name}.json", file)
-        if sha(file) != cfg["faults"][name]:
-            raise ValueError(f"wrong frozen sequence digest for {name}")
+    if name == "t0":
+        events = []
+        save(file, dict(sequence_id=name, world_size=cfg["world_size"], events=events))
     else:
-        cases = [(7, .25), (10, .6)] if name == "smoke" else []
-        events = [dict(fault_index=k, kind="single_gpu", failed_ranks=[rank], offset=offset,
-                       positions=[dict(node_index=rank//8, local_gpu=rank%8)])
-                  for k, (rank, offset) in enumerate(cases, 1)]
-        save(file, dict(sequence_id=name, events=events))
-    sequence = read(file)
-    events = sequence["events"]
+        events = load_stream(cfg, name, destination=file)["events"]
     cfg.update(sequence_id=name, sequence_sha256=sha(file), events=events, train_iters=20+9*len(events))
-
-
-def t0_gate(ours, soft_digest, cfg):
-    report = read(ours / "chain_summary.json")
-    if (report["status"] != "ok" or report["sequence_id"] != "t0" or report["world_size"] != 256
-            or report["cache_sha256"] != cfg["cache_sha256"] or report["gbs"] != cfg["gbs"]
-            or len(report["steps"]) != 20 or not report["steps"][0]["batch_verified"]
-            or report["steps"][0]["batch_sha256"] != soft_digest):
-        raise ValueError(f"need complete Chameleon t0 with first batch matching SOFT {soft_digest}")
-    print("T0 FIRST BATCH MATCH", soft_digest, flush=True)
 
 
 def archive_run(root):
@@ -104,41 +85,47 @@ def complete(suite, name, commit):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("smoke", "t0", *GROUPS), nargs="?")
-    parser.add_argument("--only", choices=sum(GROUPS.values(), ()))
+    parser.add_argument("action", choices=("smoke", "t0", "primary", "errorbars"), nargs="?")
+    parser.add_argument("--world-size", type=int, choices=GROUPS, help="default 256, omit for smoke")
+    parser.add_argument("--only", help="one stream at the selected world size")
     parser.add_argument("--expect-sha", required=True)
     parser.add_argument("--jobid", type=int)
     parser.add_argument("--resume", type=Path, help="existing suite directory printed by a previous launch")
-    parser.add_argument("--t0", type=Path, help="Chameleon t0 run directory containing chain_summary.json")
-    parser.add_argument("--soft-t0", type=Path, help="SOFT t0-14b raw measurements/events.jsonl")
     args = parser.parse_args()
-    if args.only and args.action and args.only not in GROUPS.get(args.action, ()):
-        parser.error("--only must belong to the selected group")
     action = args.action or "primary"
-    cases = (args.only,) if args.only else GROUPS.get(action, (action,))
-    if action in GROUPS and not (args.t0 and args.soft_t0):
-        parser.error("formal chains require --t0 and --soft-t0")
+    if action == "smoke" and args.world_size:
+        parser.error("smoke always uses 16 ranks, omit --world-size")
+    world = 16 if action == "smoke" else args.world_size or 256
+    groups = GROUPS.get(world, {})
+    if action == "errorbars" and action not in groups:
+        parser.error("errorbars applies only to 256 ranks")
+    cases = groups.get(action, (action,))
+    if args.only is not None:
+        eligible = groups.get(action, ()) if args.action else sum(groups.values(), ())
+        if args.only not in eligible:
+            parser.error("--only must belong to the selected world size and group")
+        cases = (args.only,)
     if socket.gethostname().split(".")[0] != "zz-login02" or not os.environ.get("TMUX"):
         parser.error("start the runner inside tmux on zz-login02")
     check_checkout(args.expect_sha)
     check_space()
-    cfg = read(REPO / "configs/chain_14b.json")
-    smoke = cfg.pop("smoke")
-    if action == "smoke":
-        cfg.update(smoke)
-    cfg.update(commit=args.expect_sha, world_size=cfg["pp"] * cfg["dp"])
-    soft_digest = soft_first_batch(args.soft_t0) if args.soft_t0 else None
-    if action in GROUPS:
-        t0_gate(args.t0, soft_digest, cfg)
-        cfg.update(t0=str(args.t0.resolve()), soft_t0=str(args.soft_t0.resolve()), first_batch_sha256=soft_digest)
+    cfg = scale_config(read(REPO / "configs/chain_14b.json"), world)
+    cfg["commit"] = args.expect_sha
+    # Validate the whole group before opening any Slurm step, including check_idle.
+    for name in cases:
+        if name != "t0":
+            load_stream(cfg, name)
     if args.resume:
         suite = args.resume.resolve()
-        if (suite.parent != RUNS.resolve() or not suite.name.startswith("chameleon-chain-")
-                or read(suite / "suite.json")["commit"] != args.expect_sha):
-            parser.error("--resume must reference a Chameleon suite at this commit")
+        if suite.parent != RUNS.resolve() or not suite.name.startswith("chameleon-chain-"):
+            parser.error("--resume must reference a Chameleon suite")
+        previous = read(suite / "suite.json")
+        if (previous["commit"] != args.expect_sha or previous["world_size"] != world
+                or not set(cases) <= set(previous["cases"])):
+            parser.error("--resume requires the same commit, world size and original cases")
     else:
-        suite = Path(tempfile.mkdtemp(dir=RUNS, prefix="chameleon-chain-")).resolve()
-        save(suite / "suite.json", dict(commit=args.expect_sha, cases=cases))
+        suite = Path(tempfile.mkdtemp(dir=RUNS, prefix=f"chameleon-chain-w{world}-")).resolve()
+        save(suite / "suite.json", dict(commit=args.expect_sha, world_size=world, cases=cases))
     print("SUITE", suite, flush=True)
     pending = [name for name in cases if not complete(suite, name, args.expect_sha)]
     if not pending:
@@ -155,11 +142,12 @@ def main():
         print("RUN", root, flush=True)
         for directory in ("measurements", "control", "logs", "calibration", "training", "preflight"):
             (root / directory).mkdir()
-        job, nodes, _ = select_idle(root, cfg["world_size"] // 8, job, hosts)
+        run = cfg.copy()
+        write_sequence(root, name, run)
+        job, nodes, _ = select_idle(root, world // 8, job, hosts)
         hosts = ",".join(nodes)
         print("PLACEMENT", job, hosts, flush=True)
-        run = dict(cfg, jobid=job, nodes=nodes)
-        write_sequence(root, name, run)
+        run.update(jobid=job, nodes=nodes)
         save(root / "config.json", run)
         save(root / "measurements/shared_samples.json", receipt)
         cmd = [sys.executable, "-B", str(REPO / "scripts/launch_chain.py"),
@@ -169,12 +157,10 @@ def main():
         try:
             subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL)
             report = read(root / "chain_summary.json")
-            if (report["status"] != "ok" or report["sequence_id"] != name
+            if (report["status"] != "ok" or report["sequence_id"] != name or report["world_size"] != world
                     or len(report["faults"]) != len(run["events"])
                     or report["sequence_sha256"] != run["sequence_sha256"]):
                 raise RuntimeError(report.get("failure_reason", "incomplete measurement"))
-            if name == "t0" and soft_digest:
-                t0_gate(root, soft_digest, cfg)
         finally:
             checksum, names = archive_run(root)
         required = ["config.json", "sequence.json", "measurements/events.jsonl",

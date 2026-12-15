@@ -9,6 +9,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from chameleon.chain_data import digest
+from chameleon.chain_faults import scale_config
 from chameleon.chain_report import reduce_run
 from chameleon.chain_run import PlanCache, center_for, fit_profile, layout, measure, runtime, topology
 from chameleon.eval_io import save
@@ -17,14 +18,14 @@ from chameleon.eval_io import save
 def main():
     import numpy as np
     os.environ["CHAMELEON_EVAL_MODE"] = "chain"
-    cfg = json.loads((ROOT / "configs/chain_14b.json").read_bytes())
+    cfg = scale_config(json.loads((ROOT / "configs/chain_14b.json").read_bytes()), 64)
     with tempfile.TemporaryDirectory(prefix="chain-gloo-") as tmp:
         path = Path(tmp)
         cfg.update(model="synthetic", num_layers=2, pp=2, dp=2, hidden_size=16, num_heads=2,
                    groups=1, kv=8, ffn=32, sequence_length=8, vocab_size=32, gbs=128, train_iters=38,
-                   cache=tmp, sample_cycle=384, cache_sha256="synthetic",
-                   events=[dict(fault_index=1, failed_ranks=[3], offset=.25),
-                           dict(fault_index=2, failed_ranks=[2], offset=.6)])
+                   cache=tmp, sample_cycle=384, cache_sha256="synthetic", world_size=4,
+                   events=[dict(fault_index=1, kind="single_gpu", u=.8, offset=.25),
+                           dict(fault_index=2, kind="single_gpu", u=.7, offset=.6)])
         ids = np.random.default_rng(1234).integers(0, 32, (384,8), dtype=np.int64)
         labels, mask = (ids+1)%32, np.ones_like(ids, dtype="<f4")
         for key, arr in dict(tokens=ids, labels=labels, loss_mask=mask, position_ids=ids).items():
@@ -34,7 +35,8 @@ def main():
         hashes = [digest(rows[i:i+128]) for i in range(0,len(ids),128)]
         save(path / "measurements/shared_samples.json", dict(cache_sha256="synthetic", batch_sha256=hashes))
         initial = topology(cfg)
-        table = dict(model="synthetic", sequence_id="gloo", gbs=128, mtti_s=600, budget_gib=30.6,
+        table = dict(model="synthetic", sequence_id="gloo", gbs=128, mtti_s=cfg["mtti_s"], budget_gib=30.6,
+                     lr_decay_iters=cfg["lr_decay_iters"],
                      initial_layout=layout(initial), events=[], planned_faults=2,
                      padded_vocab_size=32, sample_cycle=384)
         profile = fit_profile(initial, path / "profile", cfg)

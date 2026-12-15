@@ -12,44 +12,66 @@ git worktree add --detach /public/home/qianyj1/harry/lxh/e2e_runs/chameleon-src-
 tmux new-session -s chameleon-chain -c /public/home/qianyj1/harry/lxh/e2e_runs/chameleon-src-FULL_SHA
 ```
 
-以下命令在该 tmux 窗口按阶段运行。重新连接使用 `tmux attach -t chameleon-chain`。每项均复查完整 SHA 和工作区干净，启动前只读验签共享缓存。写入大文件前检查至少有 200 GB 可用。
+以下命令在该 tmux 窗口按阶段运行。重新连接使用 `tmux attach -t chameleon-chain`。每项均复查完整 SHA 和工作区干净，启动前只读验签共享缓存。写入大文件前检查至少有 30 GB 可用。
 
 ```bash
 python3 -B scripts/chain_run.py smoke --expect-sha FULL_SHA
 ```
 
-8 层，TP1×PP8×DP2，GBS256。提交 20 步后故障 rank 7，首个窗口结束后故障 rank 10。无扩窗时第二次故障前已提交 26 步。两次恢复、后续提交及归档校验成功后应看到 `SMOKE OK`。预计 12–25 分钟，另计启动、校准和预计算。
+8 层，TP1×PP8×DP2，GBS256。提交 20 步后注入第一次单卡故障，首个窗口结束后注入第二次。两次均按上次已提交布局的活动物理卡映射。两次恢复、后续提交及归档校验成功后应看到 `SMOKE OK`。预计 12–25 分钟，另计启动、校准和预计算。
 
-## 2. 256 卡 t0
+冒烟和正式链共用 SOFT 提交 `5358fc663b423f0dee5a85ab2128abdc1b8bc2c0` 的 v2 随机流。启动器在首个 Slurm step 前校验 `configs/faults/v2/SHA256SUMS` 和所选流。每次故障按当前活动物理卡映射同一个选择值，因此不同系统的目标卡号可能不同。
 
-```bash
-python3 -B scripts/chain_run.py t0 --expect-sha FULL_SHA
-```
+各规模的 t0 均为 20 步无故障训练。从 `chain_summary.json` 读取 `t0.first_batch_sha256` 和 `t0.steps_2_20_s`，供离线对比。主链无需提供 t0 凭据。每步的 `learning_rate` 为该次优化器更新实际使用的值。
 
-记录输出的 `RUN` 路径，后面作为 `CHAMELEON_T0_RUN`。20 步无故障，预计 8–15 分钟。暂缺 SOFT t0 时可独立运行。正式链开跑前用 `SOFT_T0_EVENTS` 指定 SOFT t0-14b 原始 `measurements/events.jsonl` 的绝对路径。以 256 卡首步实际样本见证复算首批摘要，只有一致时才放行，不比较步长和 loss。
+每条正式链从 TP1×PP32 开始，每副本 128 个微批。使用本次分配的原生 14B TP1 实测输入，标定和预计算分别计时。组内固定同一分配及节点，两项间隔至少 15 秒。
 
-## 3. 分组运行
+## 2. 64 卡，8 节点
 
-第一组默认顺序为 A-11、B-11。每条链从初始配置开始，使用本次集群原生 14B TP1 标定，校准、候选预计算耗时单列。组内固定同一分配、节点及顺序，两项间隔至少 15 秒。A 系列每条约 60–110 分钟，B-11 约 35–70 分钟，另为每次标定和预计算预留 10–30 分钟。
+DP2，GBS256，式 8 的 D 为 2400 秒，学习率衰减 92 步。先跑 t0，随后依次运行 A-11-w64、B-11-w64。
 
 ```bash
-python3 -B scripts/chain_run.py primary --expect-sha FULL_SHA --t0 CHAMELEON_T0_RUN --soft-t0 SOFT_T0_EVENTS
+python3 -B scripts/chain_run.py t0 --world-size 64 --expect-sha FULL_SHA &&
+sleep 15 &&
+python3 -B scripts/chain_run.py primary --world-size 64 --expect-sha FULL_SHA
 ```
+
+## 3. 128 卡，16 节点
+
+DP4，GBS512，D 为 1200 秒，学习率衰减 164 步。先跑 t0，随后依次运行 A-11-w128、B-11-w128。
+
+```bash
+python3 -B scripts/chain_run.py t0 --world-size 128 --expect-sha FULL_SHA &&
+sleep 15 &&
+python3 -B scripts/chain_run.py primary --world-size 128 --expect-sha FULL_SHA
+```
+
+## 4. 256 卡第一组，32 节点
+
+DP8，GBS1024，D 为 600 秒，学习率衰减 308 步。先跑 t0，随后依次运行 A-11、B-11。
+
+```bash
+python3 -B scripts/chain_run.py t0 --world-size 256 --expect-sha FULL_SHA &&
+sleep 15 &&
+python3 -B scripts/chain_run.py primary --world-size 256 --expect-sha FULL_SHA
+```
+
+## 5. 256 卡第二组，32 节点
 
 第二组为 A-22、A-33，按需补跑，可以使用另一次 32 节点分配。
 
 ```bash
-python3 -B scripts/chain_run.py errorbars --expect-sha FULL_SHA --t0 CHAMELEON_T0_RUN --soft-t0 SOFT_T0_EVENTS
+python3 -B scripts/chain_run.py errorbars --world-size 256 --expect-sha FULL_SHA
 ```
 
-单条运行可将下例链名换成任一冻结序列。恢复整组时将 `SUITE_DIR` 替换为该组之前打印的 `SUITE` 目录。如恢复第二组，改用 `errorbars`。
+## 6. 单条运行、续跑和交接
+
+单条运行时同时指定对应规模和链名。恢复整组时沿用原提交、规模和分组，将 `SUITE_DIR` 换成该组之前打印的 `SUITE` 目录。
 
 ```bash
-python3 -B scripts/chain_run.py --only B-11 --expect-sha FULL_SHA --t0 CHAMELEON_T0_RUN --soft-t0 SOFT_T0_EVENTS
-python3 -B scripts/chain_run.py primary --resume SUITE_DIR --expect-sha FULL_SHA --t0 CHAMELEON_T0_RUN --soft-t0 SOFT_T0_EVENTS
+python3 -B scripts/chain_run.py --only B-11-w64 --world-size 64 --expect-sha FULL_SHA
+python3 -B scripts/chain_run.py primary --world-size 64 --resume SUITE_DIR --expect-sha FULL_SHA
 ```
-
-## 4. 交接
 
 每项在 `/public/home/qianyj1/harry/lxh/e2e_runs/chameleon-chain-…/` 下独立建目录，输出 `chain_summary.json`、`measurements/events.jsonl`、`faults.csv`、`report.md`、配置、序列和来源信息。每项结束即生成同名 tar.gz 和 SHA-256，启动脚本自动复核。可在 `SUITE` 目录中单独复核交接文件。
 

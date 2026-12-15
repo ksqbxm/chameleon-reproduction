@@ -9,7 +9,6 @@
   "sequence_length": 2048,
   "seed": 1234,
   "micro_batch_size": 1,
-  "gbs": 1024,
   "vocab_size": 152576,
   "make_vocab_size_divisible_by": 256,
   "eps": 0.00001,
@@ -20,25 +19,17 @@
   "overlap_grad_reduce": false,
   "tp": 1,
   "pp": 32,
-  "dp": 8,
   "budget_gib": 30.6,
   "transient_gib": 62.98,
-  "mtti_s": 600,
   "cache": "/public/home/qianyj1/harry/lxh/e2e_runs/soft_samples_14b_s1234_n192000_v1",
   "sample_cycle": 192000,
   "cache_sha256": "5c28ae97ac8bf63256b82b6b42c1e42cea077f61414d31083e8b523b01e9a064",
   "sums_sha256": "58edbe72621edfe326393524939bdda1e2e88db2e330dc6749f0844694822a13",
   "image": "42.228.13.241:5000/jenkins/model_test_env/megatron:0.19.2-ubuntu22.04-dtk2610-py3.12-sf_b075-20261204-1146",
-  "smoke": {
-    "num_layers": 8,
-    "pp": 8,
-    "dp": 2,
-    "gbs": 256
-  },
-  "faults": {
-    "A-11": "85cfaa0fc6391c7920617654ee622b657624a300e36fa38712138ce6b0c7b347",
-    "A-22": "7f2cfcc3e25b3cd0382c536cd81d323eacd1573faa665be8fb1fc2e232ec7d3b",
-    "A-33": "958d036f23a4b434014af00dc8bbf498887237846100c15d828e7912afca23b7",
-    "B-11": "5ea569ace25e9f1637319cadf55c67bf18df8e0761265072eebf625e569fba89"
+  "scales": {
+    "16": {"num_layers": 8, "pp": 8, "dp": 2, "gbs": 256, "mtti_s": 600, "lr_decay_iters": 38},
+    "64": {"dp": 2, "gbs": 256, "mtti_s": 2400, "lr_decay_iters": 92},
+    "128": {"dp": 4, "gbs": 512, "mtti_s": 1200, "lr_decay_iters": 164},
+    "256": {"dp": 8, "gbs": 1024, "mtti_s": 600, "lr_decay_iters": 308}
   }
 }

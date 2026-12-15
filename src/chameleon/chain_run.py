@@ -8,6 +8,7 @@ import statistics
 import time
 
 from .chain_data import verify_arrays, verify_batch
+from .chain_faults import resolve_event
 from .contracts import ClusterState, FailureEvent, WorkerIdentity, stable_hash
 from .decision_center import DecisionCenter
 from .eval_config import layout_costs, partition
@@ -25,7 +26,7 @@ def topology(cfg):
         raise ValueError("initial microbatch partition must be symmetric with MBS 1")
     c = QwenConfig(global_batch_size=cfg["gbs"], cache_digest=cfg["cache_sha256"], chain=True,
                    **{k: cfg[k] for k in ("vocab_size", "hidden_size", "num_layers", "num_heads",
-                       "ffn", "groups", "kv", "cache", "train_iters", "eps", "sequence_length",
+                       "ffn", "groups", "kv", "cache", "train_iters", "lr_decay_iters", "eps", "sequence_length",
                        "micro_batch_size", "seed", "dropout", "recompute", "sample_cycle")})
     peak, stages = partition(layout_costs(c), pp, cfg["gbs"] // dp, nonempty=True)
     if peak > cfg["budget_gib"] * 2**30:
@@ -36,6 +37,10 @@ def topology(cfg):
 
 def physical(worker):
     return int(worker.worker_id.split("-")[-1])
+
+
+def active_ranks(topo):
+    return {physical(topo.ranks[r]) for pipeline in topo.pipeline_ranks for r in pipeline if r is not None}
 
 
 def layout(topo):
@@ -96,7 +101,6 @@ def choose_and_recover(rt, failure, timing, profile, cache, cfg):
     plan = dict(policy=decision.plan.policy, layout=layout(rt.topology), candidates=estimates,
                 predicted_step_s=decision.plan.estimated_step_time_s, selection_reason=reason,
                 elapsed_before_decision_s=decision.derivation["elapsed_before_decision_s"],
-                active_ranks=[physical(w) for w in rt.topology.ranks], idle_ranks=[],
                 rerouting_infeasible_reason=None if route["feasible"] else "; ".join(route["rejection_reasons"]))
     if isinstance(rt.topology, ReroutingTopology):
         t = rt.topology
@@ -128,12 +132,15 @@ def fit_profile(topo, directory, cfg, launcher=None):
         return compose(topo.config, trainer.snapshot_profiles(), cal)
 
 
-def emit_commits(rt, reply, staged, emit, cfg, hashes):
+def emit_commits(rt, reply, staged, emit, cfg, hashes, idle_count=0):
     topo, i = rt.topology, reply["step_id"]
     routed = isinstance(topo, ReroutingTopology)
     gbs = cfg["gbs"]
     batch, commits = [None] * gbs, []
+    learning_rate = reply["reports"][0]["learning_rate"]
     for rank, row in enumerate(reply["reports"]):
+        if row["learning_rate"] != learning_rate:
+            raise RuntimeError(f"inconsistent optimizer learning rate at step {i}")
         p, s = topo.location(rank)
         witnesses = row["consumed_samples"]
         indices = []
@@ -154,6 +161,7 @@ def emit_commits(rt, reply, staged, emit, cfg, hashes):
         data = dict(iteration=i, rank_location=[p,s,0], padded_vocab_size=cfg["vocab_size"],
                     interval_start_s=start, interval_end_s=end, commit_interval_s=end-start,
                     samples=witnesses, consumed_samples=i*gbs, loss=loss, skipped=False,
+                    active_count=len(topo.ranks), idle_count=idle_count,
                     recovery=staged is not None, generation=rt.state.generation)
         if routed:
             data["sample_indices"] = indices
@@ -165,6 +173,7 @@ def emit_commits(rt, reply, staged, emit, cfg, hashes):
         raise RuntimeError(f"unserved logical sample at step {i}")
     checksum = verify_batch(batch, i, gbs, hashes)
     commits[0]["batch_sha256"] = checksum
+    commits[0]["learning_rate"] = learning_rate
     for w, data in zip(topo.ranks, commits):
         emit("commit", rank=physical(w), **data)
     if max(r["peak_allocated_bytes"] for r in commits) > cfg["transient_gib"] * 2**30:
@@ -189,19 +198,25 @@ def measure(rt, cfg, table, profile, cache, stream, hashes):
     emit("chain_t0_verified", steps=20, samples=20*cfg["gbs"])
     reference = statistics.median(initial[3:])
     print("20 committed batches verified", flush=True)
-    for event in cfg["events"]:
+    world = cfg["world_size"]
+    alive = set(range(world))
+    for draw in cfg["events"]:
+        event = resolve_event(draw, active_ranks(rt.topology), alive, world)
         k, offset = event["fault_index"], event["offset"]
-        failed = set(event["failed_ranks"])
-        workers = tuple(w.worker_id for w in rt.topology.ranks if physical(w) in failed)
-        if not failed or len(workers) != len(failed):
+        victims = set(event["active_victims"])
+        workers = tuple(w.worker_id for w in rt.topology.ranks if physical(w) in victims)
+        if not victims or len(workers) != len(victims):
             raise ValueError(f"invalid active victims at event {k}")
         step = rt.state.committed_global_step
         failure = FailureEvent(workers, rt.state.generation, step)
         timing = rt.inject_prefix(failure, offset, reference)
-        emit("chain_fault", fault_index=k, iteration=step+1, requested_offset=offset,
-             reference_step_s=reference, failed_ranks=sorted(failed), **timing)
+        alive.difference_update(event["failed_ranks"])
+        emit("chain_fault", iteration=step+1, requested_offset=offset,
+             reference_step_s=reference, **event, **timing)
         stream.flush()
         plan, phases, staged = choose_and_recover(rt, failure, timing, profile, cache, cfg)
+        active = active_ranks(rt.topology)
+        plan.update(active_ranks=sorted(active), idle_ranks=sorted(alive-active))
         table["events"].append(dict(event, **plan))
         emit("chain_decision", fault_index=k, **plan)
         stream.flush()
@@ -214,7 +229,8 @@ def measure(rt, cfg, table, profile, cache, stream, hashes):
                 clock = reply["reports"][0]
                 emit("chain_recovery", fault_index=k, iteration=step+1,
                      recovery_step_wall_s=clock["interval_end_s"]-clock["compute_start_s"], **phases)
-            duration = emit_commits(rt, reply, staged if j == 0 else None, emit, cfg, hashes)
+            duration = emit_commits(rt, reply, staged if j == 0 else None, emit, cfg, hashes,
+                                    idle_count=len(plan["idle_ranks"]))
             stream.flush()
             if j >= 3:
                 window.append(duration)
@@ -279,7 +295,7 @@ def main():
         raise ValueError("unexpected shared cache receipt")
     verify_arrays(cfg)
     initial = topology(cfg)
-    table = {k: cfg[k] for k in ("model","sequence_id","sequence_sha256","gbs","budget_gib","mtti_s")}
+    table = {k: cfg[k] for k in ("model","sequence_id","sequence_sha256","gbs","budget_gib","mtti_s","lr_decay_iters")}
     table.update(initial_layout=layout(initial), planned_faults=len(cfg["events"]), events=[],
                  padded_vocab_size=cfg["vocab_size"], sample_cycle=cfg["sample_cycle"])
     provenance = {k: cfg[k] for k in ("commit", "nodes", "jobid", "image", "sequence_sha256", "cache_sha256")}

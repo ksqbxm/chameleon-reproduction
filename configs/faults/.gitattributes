@@ -1,1 +1,2 @@
 *.json -text
+SHA256SUMS -text whitespace=cr-at-eol

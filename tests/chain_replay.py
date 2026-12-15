@@ -1,4 +1,4 @@
-"""CPU-only 114-event planner check. The fixture is never a production profile."""
+"""CPU-only 152-event planner check. The fixture is never a production profile."""
 
 import argparse
 from dataclasses import asdict
@@ -12,13 +12,15 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+from chameleon.chain_faults import GROUPS, load_stream, resolve_event, scale_config
+from chameleon.chain_run import center_for, physical, topology as make_topology
 from chameleon.contracts import ClusterState, FailureEvent, WorkerIdentity, stable_hash
-from chameleon.decision_center import DecisionCenter, RecoveryState
-from chameleon.eval_config import layout_costs, partition
+from chameleon.decision_center import RecoveryState
+from chameleon.eval_config import layout_costs
 from chameleon.model import parameter_inventory
 from chameleon.plan_cache import PlanCache
-from chameleon.qwen import QwenConfig, QwenStage
-from chameleon.runtime import DynamicTopology, ReroutingTopology, SymmetricTopology
+from chameleon.qwen import QwenStage
+from chameleon.runtime import DynamicTopology, ReroutingTopology
 from chameleon.state_sources import StateTensor, WorkerInventory
 
 
@@ -58,28 +60,28 @@ def fixture(config, rows, cal):
 
 
 def replay(name, events, spec, cal):
-    config = QwenConfig(spec["vocab_size"], spec["hidden_size"], spec["num_layers"], spec["num_heads"],
-                        spec["ffn"], spec["groups"], spec["kv"], spec["gbs"], "", 20+9*len(events),
-                        spec["eps"], recompute=True, chain=True, sample_cycle=spec["sample_cycle"])
+    topology = make_topology(dict(spec, train_iters=20+9*len(events)))
+    config = topology.config
     rows = layout_costs(config)
     profile, tensor_map = fixture(config, rows, cal)
     required = tuple(t for ts in tensor_map.values() for t in ts)
-    _, stages = partition(rows, spec["pp"], spec["gbs"]//spec["dp"], nonempty=True)
+    stages = topology.layouts[0]
     assert [sum(m.startswith("blocks.") for m in stage) for stage in stages] == [1]*27 + [3]*4 + [1]
     steady, transient = (int(spec[k]*2**30) for k in ("budget_gib", "transient_gib"))
-    world, cache = spec["pp"]*spec["dp"], PlanCache()
-    workers = tuple(WorkerIdentity(f"physical-{r:03}", r, 0) for r in range(world))
-    topology = SymmetricTopology(ClusterState(workers, spec["gbs"]), config, tuple(stages))
-    for index, event in enumerate(events):
-        failed = tuple(f"physical-{r:03}" for r in event["failed_ranks"])
-        d, step = topology.dp_size, 20 + 6*index
-        center = DecisionCenter(config, expected_identity=profile["identity"], r_dp=(d-1, d, d+1),
-                                r_pp=range(1, 41), memory_capacity_bytes=steady,
-                                transient_capacity_bytes=transient, plan_cache=cache)
-        if not index:
-            center.precompute_single_failures(topology, profile)
-        owners = tuple(tuple(topology.ranks[r] if r is not None else None for r in ranks)
+    world, cache = spec["world_size"], PlanCache()
+    alive = set(range(world))
+    center_for(topology, profile, cache, spec, 1).precompute_single_failures(topology, profile)
+    for index, draw in enumerate(events):
+        workers = topology.ranks
+        owners = tuple(tuple(workers[r] if r is not None else None for r in ranks)
                        for ranks in topology.pipeline_ranks)
+        active = {physical(w) for row in owners for w in row if w is not None}
+        event = resolve_event(draw, active, alive, world)
+        failed = tuple(w.worker_id for w in workers if physical(w) in event["active_victims"])
+        alive.difference_update(event["target_ranks"])
+        assert 0 in alive and world - len(alive) == event["cumulative_lost"]
+        center = center_for(topology, profile, cache, spec, len(failed))
+        step = 20 + 6*index
         inventories = tuple(WorkerInventory(w, step, tuple(t for m in stage for t in tensor_map[m]))
                             for pipeline, layout in zip(owners, topology.layouts)
                             for w, stage in zip(pipeline, layout) if w and w.worker_id not in failed)
@@ -91,7 +93,7 @@ def replay(name, events, spec, cal):
         assert peak <= steady and transition <= transient
         workers = tuple(WorkerIdentity(w.worker_id, i, index+1)
                         for i, w in enumerate(state.survivor_state.workers))
-        assert len(workers) == world - event["cumulative_lost"]
+        assert {physical(w) for w in workers} == alive
         new = ClusterState(workers, spec["gbs"], index+1, step)
         if candidate.policy == "dynamic":
             manifest = candidate.execution
@@ -103,13 +105,13 @@ def replay(name, events, spec, cal):
                                                for row in owners))
         print(name, index+1, candidate.policy, len(workers), round(peak/2**30, 3), round(transition/2**30, 3),
               flush=True)
-    assert len(workers) == 224
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cal14", required=True, type=Path)
-    data = parser.parse_args().cal14.read_bytes()
+    args = parser.parse_args()
+    data = args.cal14.read_bytes()
     assert hashlib.sha256(data).hexdigest() == "fa29c191626153005666db2869ba6398cdc89363d2abff0bcfe8cd18c7571285"
     cal = json.loads(data)
     spec = json.loads((ROOT / "configs/chain_14b.json").read_bytes())
@@ -122,13 +124,17 @@ def main():
     with patch("chameleon.estimators.validate_snapshot", new=lambda *_: None), \
             patch("chameleon.restorer.validate_snapshot", new=lambda *_: None), \
             patch("chameleon.restorer.calibration_times_s", new=lambda _: (curve, 0.)):
-        for name, digest in spec["faults"].items():
-            raw = (ROOT / "configs/faults" / (name + ".json")).read_bytes()
-            assert hashlib.sha256(raw).hexdigest() == digest
-            events = json.loads(raw)["events"]
-            replay(name, events, spec, cal)
-            count += len(events)
-    assert count == 114
+        for world in (64, 128, 256):
+            cfg = scale_config(spec, world)
+            for group in GROUPS[world].values():
+                for name in group:
+                    singles, nodes = (world//16, max(1, world//128)) if name.startswith("B-") else (world//8, 0)
+                    events = load_stream(cfg, name)["events"]
+                    assert sum(e["kind"] == "single_gpu" for e in events) == singles
+                    assert sum(e["kind"] == "node_failure" for e in events) == nodes
+                    replay(name, events, cfg, cal)
+                    count += len(events)
+    assert count == 152
     print("CPU chain planning OK:", count, "events (estimated GiB, not measured peaks)")
 
 

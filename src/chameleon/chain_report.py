@@ -6,7 +6,8 @@ import statistics
 from collections import defaultdict
 from pathlib import Path
 
-from .chain_data import digest, verify_batch
+from .chain_data import digest, sha, verify_batch
+from .chain_faults import resolve_event
 from .eval_io import read, save
 
 
@@ -18,33 +19,6 @@ T0 = 20
 def _check(valid, message):
     if not valid:
         raise ValueError(message)
-
-
-def soft_first_batch(path):
-    """Read SOFT t0-14b evidence, independent of its m1 timing summary and installation."""
-    path = Path(path)
-    if path.is_dir():
-        if (path / "measurements").is_dir():
-            path /= "measurements"
-        path /= "events.jsonl"
-    first = {}
-    with path.open(encoding="utf-8") as stream:
-        for line in stream:
-            row = json.loads(line)
-            if row["event"] != "commit" or row["iteration"] != 1:
-                continue
-            rank = row["rank"]
-            loc = [rank // 32, rank % 32 // 4, rank % 4]
-            _check(rank not in first and row["rank_location"] == loc and not row["skipped"]
-                   and not row["recovery"] and row["consumed_samples"] == 1024
-                   and row["padded_vocab_size"] == 152576 and row.get("attempt", 0) == 0
-                   and len(row["samples"]) == (128 if rank % 32 == 0 else 0),
-                   f"invalid SOFT t0 first commit on rank {rank}")
-            first[rank] = row["samples"]
-    _check(first.keys() == set(range(256)), "need SOFT t0 first commits from all 256 ranks")
-    batch = [w for r in range(0, 256, 32) for w in first[r]]
-    _check([s[0] for s in batch] == list(range(1024)), "SOFT t0 sample order differs")
-    return digest(batch)
 
 
 def _windows(durations, gbs):
@@ -94,8 +68,13 @@ def _mapping(layout, world, layers, gbs, routed=False):
     return slots
 
 
-def _step(i, rows, slots, layout, clock, gbs, hashes, recovery, routed, vocab):
+def _step(i, rows, slots, layout, clock, gbs, hashes, recovery, routed, vocab, idle_count, soft_smoke):
     _check(rows.keys() == {r for r, pos in enumerate(slots) if pos}, f"incomplete commit at step {i}")
+    lr = None if soft_smoke else rows[clock]["learning_rate"]
+    if not soft_smoke:
+        _check(math.isfinite(lr) and lr > 0, f"bad learning rate at step {i}")
+        _check(all(row["active_count"] == len(rows) and row["idle_count"] == idle_count
+                   for row in rows.values()), f"bad rank counts at step {i}")
     losses, batch = {}, []
     if routed:
         batch = [None] * gbs
@@ -127,11 +106,12 @@ def _step(i, rows, slots, layout, clock, gbs, hashes, recovery, routed, vocab):
     primary = min(losses, key=int)
     return dict(iteration=i, start_s=start, end_s=end, duration_s=duration, samples=gbs,
                 sample_start=(i-1)*gbs, cache_start=(i-1)*gbs % (128*len(hashes)), batch_sha256=checksum,
-                batch_verified=True, loss=losses[primary], loss_rank=int(primary),
+                batch_verified=True, learning_rate=lr, active_count=len(rows), idle_count=idle_count,
+                loss=losses[primary], loss_rank=int(primary),
                 loss_by_rank=losses, loss_agrees=len(set(losses.values())) == 1)
 
 
-def _cost(steps, mark, phases, gbs, idle):
+def _cost(steps, mark, phases, gbs):
     """One recovery commit, two aftershocks, then the first valid 3..6 step CV window."""
     times = [s["duration_s"] for s in steps]
     _check(6 <= len(times) <= 9, "invalid recovery window length")
@@ -145,15 +125,15 @@ def _cost(steps, mark, phases, gbs, idle):
     signal = mark["injection_s"]
     _check(first["start_s"] <= signal <= mark["exit_ready_s"] <= first["end_s"],
            "injection or exit outside the recovery interval")
-    wall = 0. if idle else first["end_s"] - signal
-    prefix = 0. if idle else signal - first["start_s"]
-    discarded = 0. if idle else mark["actual_offset_s"]
-    recovered = 0 if idle else first["samples"]
+    wall = first["end_s"] - signal
+    prefix = signal - first["start_s"]
+    discarded = mark["actual_offset_s"]
+    recovered = first["samples"]
     post = gbs / tk
     credit = recovered / post
     base = max(0., wall - credit)
     excess = [max(0., t-tk) for t in times[1:3]]
-    after = 0. if idle else sum(excess)
+    after = sum(excess)
     residual = wall - sum(phases.values())
     return dict(windows=windows, t_k=times[3:], observed_step_s=tk,
                 cv_extended=len(times) > 6, high_cv=windows["from_4"]["cv"] > .03,
@@ -162,7 +142,7 @@ def _cost(steps, mark, phases, gbs, idle):
                 discarded_timer_s=discarded, discarded_since_commit_s=prefix,
                 before_timer_s=prefix-discarded, prefix_plus_R_eq_s=prefix+base+after,
                 observed_credit_s=credit, phases=phases,
-                first_excess_s=0. if idle else phases["recovery_step_wall_s"]-tk,
+                first_excess_s=phases["recovery_step_wall_s"]-tk,
                 wall_minus_phase_sum_s=residual, unattributed_s=residual)
 
 
@@ -171,7 +151,16 @@ def _measure(root, report, table):
     plans, initial = table["events"], table["initial_layout"]
     gbs, world = table["gbs"], report["world_size"]
     layers = initial["replicas"][0]["stages"][-1]["layers"][1]
-    clock = min(plans[-1]["active_ranks"]) if plans else 0
+    soft_smoke = table["sequence_id"] == "smoke" and initial["replicas"][0]["stages"][0]["tp_size"] == 4
+    clock = min(plans[-1]["active_ranks"]) if soft_smoke else 0
+    draws = None
+    if not soft_smoke and report["sequence_sha256"]:
+        path = root / "sequence.json"
+        _check(sha(path) == report["sequence_sha256"], "wrong frozen sequence digest")
+        sequence = read(path)
+        draws = sequence["events"]
+        _check(sequence["sequence_id"] == table["sequence_id"] and len(draws) == report["planned_faults"],
+               "wrong frozen sequence or event count")
     report.update(clock_rank=clock, cache_sha256=receipt["cache_sha256"], capacity_bytes={})
     commits, waits = defaultdict(dict), defaultdict(dict)
     signals, phases, clocks = {}, {}, {}
@@ -209,7 +198,7 @@ def _measure(root, report, table):
         start = len(steps) + 1
         for i in range(start, stop):
             step = _step(i, commits[i], slots, layout, clock, gbs, receipt["batch_sha256"],
-                         recovery and i == start, routed, report["padded_vocab_size"])
+                         recovery and i == start, routed, report["padded_vocab_size"], len(alive-active), soft_smoke)
             _check(not steps or math.isclose(steps[-1]["end_s"], step["start_s"], abs_tol=1e-6,
                                               rel_tol=0.), f"non-contiguous commit interval at step {i}")
             steps.append(step)
@@ -221,8 +210,9 @@ def _measure(root, report, table):
     report["rank_mapping"] = slots
     collect(T0+1, initial, slots)
     _check(verified, "missing live t0 batch verification")
-    report["t0"] = dict(batch_verified=True, windows=_windows([s["duration_s"] for s in steps], gbs),
-                        peak=_peaks(commits, 1, T0+1))
+    durations = [s["duration_s"] for s in steps]
+    report["t0"] = dict(batch_verified=True, first_batch_sha256=steps[0]["batch_sha256"],
+                        steps_2_20_s=durations[1:], windows=_windows(durations, gbs), peak=_peaks(commits, 1, T0+1))
     reference = report["t0"]["windows"]["from_4"]["median_s"]
     for k, plan in enumerate(plans, 1):
         report["failed_fault_index"] = k
@@ -233,12 +223,16 @@ def _measure(root, report, table):
                and mark["requested_offset"] == plan["offset"]
                and math.isclose(reference, mark["reference_step_s"], abs_tol=1e-6),
                f"fault offset, reference step or boundary differs at fault {k}")
+        if not soft_smoke:
+            draw = draws[k-1] if draws is not None else {f: plan[f] for f in ("fault_index", "kind", "u", "offset")}
+            resolved = resolve_event(draw, active, alive, world)
+            _check(all(mark[key] == plan[key] == value for key, value in resolved.items()),
+                   f"fault mapping differs from pre-injection layout at fault {k}")
         failed = set(plan["failed_ranks"])
         victims = active & failed
-        _check(failed and failed <= alive and len(failed) == len(plan["failed_ranks"]),
+        _check(victims and failed <= alive and len(failed) == len(plan["failed_ranks"]),
                f"invalid physical victims at fault {k}")
         alive -= failed
-        idle = not victims
         strategy = plan.get("strategy") or plan["policy"]
         routed = strategy == "rerouting"
         layout = plan["layout"]
@@ -246,18 +240,18 @@ def _measure(root, report, table):
         active = {r for r, pos in enumerate(slots) if pos}
         _check(active <= alive and clock in active and sorted(active) == sorted(plan["active_ranks"])
                and sorted(alive-active) == sorted(plan["idle_ranks"]), f"bad rank assignment at fault {k}")
-        window = collect(end, layout, slots, not idle, routed)
-        spans = {p: 0. if idle else phases[k][p] for p in PHASES}
+        window = collect(end, layout, slots, True, routed)
+        spans = {p: phases[k][p] for p in PHASES}
         _check(all(math.isfinite(v) and v >= 0 for v in spans.values()), f"bad phase at fault {k}")
-        data = _cost(window, mark, spans, gbs, idle)
+        data = _cost(window, mark, spans, gbs)
         donors = waits[start]
-        summary = dict(plan, strategy=strategy, status="idle_only" if idle else "selected",
+        summary = dict(plan, strategy=strategy, status="selected",
                        active_victims=sorted(victims), idle_victims=sorted(failed-victims),
                        active_count=len(active), idle_count=len(alive-active),
                        cumulative_lost=world-len(alive), lost_fraction=(world-len(alive))/world,
                        rank_mapping=slots, iteration=start, injection_s=mark["injection_s"],
                        reference_step_s=reference, actual_offset_s=mark["actual_offset_s"],
-                       planned_timer_s=None if idle else plan["offset"] * reference,
+                       planned_timer_s=plan["offset"] * reference,
                        prefix_microbatches=mark["prefix_microbatches"], exit_ready_s=mark["exit_ready_s"],
                        mtti_s=table["mtti_s"], donor_ranks=sorted(map(int, donors)),
                        donor_wait_by_rank_s=donors, donor_grad_wait_s=max(donors.values(), default=None),
@@ -269,8 +263,7 @@ def _measure(root, report, table):
                 summary.update(predicted_step_s=predicted, Q=gbs/predicted,
                                predicted_peak_bytes=selected["estimated_peak_bytes"],
                                predicted_recovery_peak_bytes=selected["estimated_transient_peak_bytes"],
-                               predicted_transition_s=selected["estimated_transition_time_s"],
-                               step_error_s=predicted-data["observed_step_s"])
+                               predicted_transition_s=selected["estimated_transition_time_s"])
         report["faults"].append(summary)
         reference = data["observed_step_s"]
     _check(len(steps) == len(commits) and len(signals) == len(plans) == report["planned_faults"],
@@ -285,7 +278,7 @@ def _write_reports(root, report, provenance):
               *PHASES, "unattributed_s", "first_excess_s", "R_wall_s", "G_rec", "Q_post",
               "observed_credit_s", "R_eq_base_s", "charged_aftershock_s", "R_eq_s", "prefix_plus_R_eq_s",
               "t_k", "observed_step_s", "cv_extended", "high_cv", "predicted_step_s",
-              "step_error_s", "predicted_transition_s", "mtti_s")
+              "predicted_transition_s", "mtti_s")
     lines = [f"# Chameleon · {report['sequence_id']}", "",
              f"状态 {report['status']}，已提交 {len(report['steps'])} 步，"
              f"已记录 {len(report['faults'])}/{report['planned_faults']} 次故障。",
@@ -338,6 +331,7 @@ def reduce_run(root, table, provenance=None, failure=None):
     world = sum(len(s["ranks"]) for r in initial["replicas"] for s in r["stages"])
     report = dict(schema_version=1, system="chameleon", world_size=world, model=table["model"],
                   gbs=table["gbs"], initial_layout=initial, mtti_s=table["mtti_s"],
+                  lr_decay_iters=table.get("lr_decay_iters"),
                   sequence_id=table["sequence_id"], sequence_sha256=table.get("sequence_sha256"),
                   budget_gib=table["budget_gib"], padded_vocab_size=table.get("padded_vocab_size",152576),
                   sample_cycle=table.get("sample_cycle",192000),
@@ -345,7 +339,7 @@ def reduce_run(root, table, provenance=None, failure=None):
                   calibration_digest=table.get("calibration_digest") or profile.get("profile_hash"),
                   planned_faults=table.get("planned_faults", len(table["events"])),
                   fault_injection=dict(active="timer_signal_then_communication_safe_point_exit",
-                                       idle_only="timer_signal_only", mid_collective_kill=False,
+                                       mid_collective_kill=False,
                                        synthetic=table["model"] == "synthetic"),
                   status="ok", failed_fault_index=None, errors=[], steps=[], faults=[])
     save(root / "measurements/decision_table.json", table)

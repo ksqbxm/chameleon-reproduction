@@ -70,14 +70,52 @@ def center_for(topo, profile, cache, cfg, lost):
                           transient_capacity_bytes=int(cfg["transient_gib"] * 2**30), plan_cache=cache)
 
 
-def choose_and_recover(rt, failure, timing, profile, cache, cfg):
+def _installation(result, parts, start):
+    """Account for serial intervals on the head. Only physical rank 0 shares its clock."""
+    joined, moved, staged, installed = (result[name][0] for name in ("joined", "targets", "staged", "installed"))
+    control = result["control_timing"]
+    join_end = joined["abort_start_s"] + joined["comm_abort_s"] + joined["comm_init_s"]
+    move_end = moved["move_start_s"] + moved["transfer_s"]
+    staged_end = staged["group_start_s"] + staged["group_build_s"]
+    barrier_end = installed["barrier_start_s"] + installed["barrier_s"]
+    parts.update(
+        harness_recovery_preflight_s=control["preflight_end_s"] - start - control["topology_build_s"],
+        topology_build_s=control["topology_build_s"],
+        migration_prepare_s=control["dispatch_s"] - control["preflight_end_s"],
+        harness_dispatch_s=joined["abort_start_s"] - control["dispatch_s"],
+        abort_s=joined["comm_abort_s"], world_rebuild_s=joined["comm_init_s"],
+        harness_join_sync_s=moved["move_start_s"] - join_end,
+        harness_transfer_validation_s=control["transfer_validation_s"],
+        harness_transfer_sync_s=staged["group_start_s"] - move_end - control["transfer_validation_s"],
+        group_build_s=staged["group_build_s"],
+        harness_staged_validation_s=control["staged_validation_s"],
+        harness_staged_sync_s=installed["install_start_s"] - staged_end - control["staged_validation_s"],
+        memory_release_s=installed["memory_release_s"],
+        layout_install_s=installed["barrier_start_s"] - installed["install_start_s"] - installed["memory_release_s"],
+        barrier_s=installed["barrier_s"], harness_install_sync_s=control["install_check_s"] - barrier_end)
+    if moved["move_timers"]:
+        parts.update(moved["move_timers"])
+    else:
+        # Rerouting retains both model and AdamW and only inventories existing state.
+        parts.update(model_rebuild_s=0., optimizer_rebuild_s=0., memory_allocate_s=0.,
+                     harness_target_inventory_s=moved["transfer_s"])
+    # Rank 0 can retain every tensor while another worker allocates a new stage.
+    maxima = {key: max(r["move_timers"].get(key, 0.) for r in result["targets"])
+              for key in ("memory_allocate_s", "model_rebuild_s", "optimizer_rebuild_s")}
+    maxima["memory_release_s"] = max(r["memory_release_s"] for r in result["installed"])
+    return maxima
+
+
+def choose_and_recover(rt, failure, timing, profile, cache, cfg, parts):
     start = time.monotonic()
     state = rt.recovery_state(failure)
+    state_ready = time.monotonic()
     center = center_for(rt.topology, profile, cache, cfg, len(failure.failed_worker_ids))
     candidates = center.evaluate_candidates(state, profile)
     decision = center.select_candidates(candidates, cfg["mtti_s"],
                                         elapsed_s=timing["detect_s"] + time.monotonic()-start)
-    decide_s = time.monotonic()-start
+    decided = time.monotonic()
+    decide_s = decided-start
     rows = decision.derivation["candidates"]
     estimates = []
     for row in rows:
@@ -88,7 +126,14 @@ def choose_and_recover(rt, failure, timing, profile, cache, cfg):
                                             for s in m["stages"]), default=None)
         estimates.append(fields)
     route = next(r for r in estimates if r["policy"] == "rerouting")
+    recovering = time.monotonic()
     result = rt.recover(failure, decision)
+    recovered = time.monotonic()
+    parts.update(harness_fault_report_s=start-timing["injection_s"]-timing["detect_s"],
+                 harness_state_snapshot_s=state_ready-start, planning_s=decided-state_ready,
+                 harness_candidate_report_s=recovering-decided,
+                 harness_install_finalize_s=recovered-result["control_timing"]["install_check_s"])
+    maxima = _installation(result, parts, recovering)
     phases = dict(detect_s=timing["detect_s"], decide_s=decide_s,
                   abort_s=result["joined"][0]["comm_abort_s"],
                   world_rebuild_s=result["joined"][0]["comm_init_s"],
@@ -107,7 +152,30 @@ def choose_and_recover(rt, failure, timing, profile, cache, cfg):
         plan["routes"] = [dict(replica_id=p, stage=s, owners=[
             physical(t.ranks[t.task_rank(p, s, mb)]) for mb in range(t.pipeline_micro_batches[p])])
             for p, ranks in enumerate(t.pipeline_ranks) for s, rank in enumerate(ranks) if rank is None]
-    return plan, phases, result["staged"]
+    return plan, phases, result["staged"], maxima, recovered
+
+
+def _commit_timing(clock, timing, parts, io, step_start):
+    """Split the original inclusive timers without charging any interval twice."""
+    start, end = clock["interval_start_s"], clock["interval_end_s"]
+    prefix = timing["injection_s"] - timing["actual_offset_s"]
+    drain = timing["exit_ready_s"] - timing["injection_s"]
+    replay = clock["replay"]
+    parts.update(
+        harness_before_prefix_s=prefix-start-io["previous_s"],
+        discarded_prefix_s=timing["actual_offset_s"], prefix_drain_s=drain,
+        victim_exit_s=timing["retire_s"],
+        harness_detection_sync_s=timing["detect_s"]-drain-timing["retire_s"],
+        harness_event_write_s=io["write_s"], harness_flush_s=io["flush_s"],
+        harness_replay_dispatch_s=clock["compute_start_s"]-step_start,
+        harness_step_sync_s=replay["step_sync_s"],
+        replay_compute_s=replay["update_end_s"]-clock["compute_start_s"]-replay["step_sync_s"],
+        harness_commit_validation_s=replay["commit_validation_s"],
+        harness_commit_sync_s=end-replay["update_end_s"]-replay["commit_validation_s"])
+    interval = end - start
+    return dict(commit_interval_s=interval, commit_breakdown_s=parts,
+                harness_s=math.fsum(v for k, v in parts.items() if k.startswith("harness_")),
+                residual_s=interval-math.fsum(parts.values()))
 
 
 def runtime(topo, directory, cfg, launcher=None, profile=False):
@@ -183,18 +251,28 @@ def emit_commits(rt, reply, staged, emit, cfg, hashes, idle_count=0):
 
 def measure(rt, cfg, table, profile, cache, stream, hashes):
     clocks = {physical(r["worker"]): r["clock_id"] for r in rt.ready}
+    io = dict(write_s=0., flush_s=0.)
 
     def emit(event, rank=0, **row):
+        start = time.monotonic()
         stream.write(json.dumps(dict(event=event, rank=rank, clock_id=clocks[rank], attempt=0,
                                      **row), allow_nan=False, separators=(",",":")) + "\n")
+        io["write_s"] += time.monotonic() - start
+
+    def flush():
+        start = time.monotonic()
+        stream.flush()
+        io["flush_s"] += time.monotonic() - start
 
     for row in rt.ready:
         emit("runtime", rank=physical(row["worker"]), memory_bytes=row["memory_bytes"],
              pid=row["pid"], device=row["device"])
     initial = []
     for _ in range(20):
-        initial.append(emit_commits(rt, rt.train_step(), None, emit, cfg, hashes))
-        stream.flush()
+        reply = rt.train_step()
+        io.update(write_s=0., flush_s=0.)
+        initial.append(emit_commits(rt, reply, None, emit, cfg, hashes))
+        flush()
     emit("chain_t0_verified", steps=20, samples=20*cfg["gbs"])
     reference = statistics.median(initial[3:])
     print("20 committed batches verified", flush=True)
@@ -209,29 +287,41 @@ def measure(rt, cfg, table, profile, cache, stream, hashes):
             raise ValueError(f"invalid active victims at event {k}")
         step = rt.state.committed_global_step
         failure = FailureEvent(workers, rt.state.generation, step)
+        io["previous_s"] = io["write_s"] + io["flush_s"]
         timing = rt.inject_prefix(failure, offset, reference)
         alive.difference_update(event["failed_ranks"])
         emit("chain_fault", iteration=step+1, requested_offset=offset,
              reference_step_s=reference, **event, **timing)
-        stream.flush()
-        plan, phases, staged = choose_and_recover(rt, failure, timing, profile, cache, cfg)
+        flush()
+        before_plan_io = io["write_s"] + io["flush_s"]
+        parts = {}
+        plan, phases, staged, maxima, recovered = choose_and_recover(rt, failure, timing, profile, cache, cfg, parts)
+        parts["harness_fault_report_s"] -= before_plan_io - io["previous_s"]
         active = active_ranks(rt.topology)
         plan.update(active_ranks=sorted(active), idle_ranks=sorted(alive-active))
         table["events"].append(dict(event, **plan))
         emit("chain_decision", fault_index=k, **plan)
-        stream.flush()
+        flush()
         if rt.device == "cuda" and max(r["peak_allocated_bytes"] for r in staged) > cfg["transient_gib"] * 2**30:
             raise RuntimeError("measured migration exceeds recovery ceiling")
         window = []
         for j in range(9):
+            if j == 0:
+                step_start = time.monotonic()
+                parts["harness_layout_report_s"] = step_start - recovered - (io["write_s"] + io["flush_s"] - before_plan_io)
             reply = rt.train_step()
             if j == 0:
                 clock = reply["reports"][0]
+                breakdown = _commit_timing(clock, timing, parts, io, step_start)
+            # The current commit and recovery records are written after interval_end_s.
+            io.update(write_s=0., flush_s=0.)
+            if j == 0:
                 emit("chain_recovery", fault_index=k, iteration=step+1,
-                     recovery_step_wall_s=clock["interval_end_s"]-clock["compute_start_s"], **phases)
+                     recovery_step_wall_s=clock["interval_end_s"]-clock["compute_start_s"],
+                     worker_max_s=maxima, **phases, **breakdown)
             duration = emit_commits(rt, reply, staged if j == 0 else None, emit, cfg, hashes,
                                     idle_count=len(plan["idle_ranks"]))
-            stream.flush()
+            flush()
             if j >= 3:
                 window.append(duration)
             if len(window) >= 3 and statistics.pstdev(window) / statistics.mean(window) <= .03:

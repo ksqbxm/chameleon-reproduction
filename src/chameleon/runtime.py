@@ -409,7 +409,7 @@ def _reduce_gradients(topology, rank, model, owner_groups, origin, optimizer=Non
 
 
 def _train_worker_step(topology, rank, model, optimizer, pp_group, owner_groups,
-                       state, profiler, origin, capture_path, *, prefix=None):
+                       state, profiler, origin, capture_path, *, prefix=None, replay=None):
     # Formal Qwen measurements use the controller's clock. Preserve logical traces
     # for routing validation without collecting worker diagnostics in this path.
     if hasattr(model.config, "family") and profiler is None:
@@ -417,7 +417,7 @@ def _train_worker_step(topology, rank, model, optimizer, pp_group, owner_groups,
     if isinstance(topology, ReroutingTopology):
         from .rerouting import train_rerouted_step
         return train_rerouted_step(topology, rank, model, optimizer, pp_group, owner_groups,
-                                   state, origin, capture_path, prefix=prefix)
+                                   state, origin, capture_path, prefix=prefix, replay=replay)
     import torch.distributed as dist
     from .data import make_batch
     from .global_loss import micro_batch_loss_sum
@@ -432,8 +432,12 @@ def _train_worker_step(topology, rank, model, optimizer, pp_group, owner_groups,
     queue = build_1f1b_schedule(depth, len(batches), pipeline=pipeline)[stage]
     step_id = state.committed_global_step + 1
     optimizer.zero_grad(set_to_none=True)
+    if replay is not None:
+        sync_start = time.monotonic()
     dist.barrier()
     _synchronize(device)
+    if replay is not None:
+        replay["step_sync_s"] = time.monotonic() - sync_start
     if origin is not None:
         start = time.monotonic()
     trace, communication, graphs, losses, consumed = [], [], {}, {}, []
@@ -493,6 +497,8 @@ def _train_worker_step(topology, rank, model, optimizer, pp_group, owner_groups,
         count = sum(len(batches[mb]) for mb in losses)
         synced, allreduces, global_loss = _complete_update(topology, rank, model, optimizer, owner_groups,
                                                           tuple(losses.values()), count, origin)
+    if replay is not None:
+        replay["update_end_s"] = time.monotonic()
     if origin is not None:
         completed_s = time.monotonic() - origin
     report = {"pid": os.getpid(), "pipeline": pipeline, "stage": stage,
@@ -765,19 +771,28 @@ def _runtime_worker(topology, rank, device_kind, backend, dtype_name, store_spec
                 _write_reply(connection, directory, old_rank, "joined", old_identity,
                              step_id=committed.committed_global_step, pid=os.getpid(),
                              comm_abort_s=init_start-abort_start, comm_init_s=time.monotonic()-init_start,
+                             **(dict(abort_start_s=abort_start) if chain else {}),
                              new_worker=asdict(new_identity), device=str(device), store=str(store_path))
                 if connection.recv_bytes(maxlength=7) != b"move":
                     raise RuntimeError("recovery requires survivor group ACKs before migration")
                 moving = time.monotonic()
+                move_timers = {} if chain else None
                 if manifest is not None:
                     candidate, candidate_optimizer, evidence = transfer_state(manifest, old_identity,
                         {w.worker_id: w.rank for w in target.ranks}, structure, model, optimizer,
-                        device, committed.committed_global_step, debug=debug)
+                        device, committed.committed_global_step, debug=debug,
+                        **(dict(timers=move_timers) if chain else {}))
                 else:
                     candidate, candidate_optimizer = model, optimizer
                     evidence = inspect_live_state(model, optimizer, committed.committed_global_step, debug=debug)
+                moved_at = time.monotonic()
+                if move_timers:
+                    # Include construction of the rank map and release of migration temporaries.
+                    move_timers["state_prepare_s"] = move_timers.pop("exchange_start") - moving
+                    move_timers["transfer_cleanup_s"] = moved_at - move_timers.pop("evidence_ready")
                 _write_reply(connection, directory, old_rank, "moved", old_identity,
-                             step_id=committed.committed_global_step, transfer_s=time.monotonic()-moving, **evidence)
+                             **(dict(move_start_s=moving, move_timers=move_timers) if chain else {}),
+                             step_id=committed.committed_global_step, transfer_s=moved_at-moving, **evidence)
                 if connection.recv_bytes(maxlength=7) != b"groups":
                     raise RuntimeError("recovery requires all target tensor ACKs before training groups")
                 building = time.monotonic()
@@ -786,6 +801,7 @@ def _runtime_worker(topology, rank, device_kind, backend, dtype_name, store_spec
                 owners = target.module_owners
                 _write_reply(connection, directory, old_rank, "staged", old_identity,
                              group_build_s=time.monotonic()-building,
+                             **(dict(group_start_s=building) if chain else {}),
                              step_id=committed.committed_global_step, new_worker=asdict(new_identity),
                              pid=os.getpid(), device=str(device), backend=backend,
                              **(dict(peak_allocated_bytes=torch.cuda.max_memory_allocated(device),
@@ -800,8 +816,12 @@ def _runtime_worker(topology, rank, device_kind, backend, dtype_name, store_spec
                 if connection.recv_bytes(maxlength=7) != b"install":
                     raise RuntimeError("recovery requires controller install after all target validations")
                 # Every target has ACKed. Only now can obsolete source modules/state be released.
+                if chain:
+                    installing = time.monotonic()
                 model, optimizer = candidate, candidate_optimizer
                 del candidate, candidate_optimizer
+                if chain:
+                    released = time.monotonic()
                 profiler = None
                 topology, identity, rank, committed = target, new_identity, new_identity.rank, target.state
                 rerouting = isinstance(topology, ReroutingTopology)
@@ -812,6 +832,9 @@ def _runtime_worker(topology, rank, device_kind, backend, dtype_name, store_spec
                     recovering = True
                 _write_reply(connection, directory, old_rank, "set", old_identity,
                              barrier_s=time.monotonic()-barrier,
+                             **(dict(install_start_s=installing, barrier_start_s=barrier,
+                                     memory_release_s=released-installing if manifest is not None else 0.)
+                                if chain else {}),
                              step_id=committed.committed_global_step, new_worker=asdict(identity),
                              released_after_ack=True)
                 continue
@@ -829,9 +852,12 @@ def _runtime_worker(topology, rank, device_kind, backend, dtype_name, store_spec
                 if device.type=="cuda" and not recovering:
                     torch.cuda.reset_peak_memory_stats(device)
                 optimizer.committed_step = committed.committed_global_step
+            replay = {} if chain and recovering and rank == 0 else None
             compute_start = time.monotonic()
             report = _train_worker_step(topology, rank, model, optimizer, pp_group, owner_groups,
-                                        committed, profiler, origin, capture_path)
+                                        committed, profiler, origin, capture_path, replay=replay)
+            if replay is not None:
+                report["replay"] = replay
             if chain:
                 recovering = False
                 report["learning_rate"] = optimizer.inner.param_groups[0]["lr"]
@@ -1073,6 +1099,9 @@ class DistributedRuntime:
             for connection in self.connections:
                 connection.send_bytes(b"step")
             replies = self._collect("ack", deadline)
+            replay = replies[0].get("replay")
+            if replay is not None:
+                validation_start = time.monotonic()
             reports = [dict({key: value for key, value in reply.items() if key not in ("kind", "received_s")},
                             worker=asdict(reply["worker"])) for reply in replies]
             if isinstance(self.topology, ReroutingTopology):
@@ -1103,6 +1132,8 @@ class DistributedRuntime:
                 commits.append({"worker_id": reply["worker"].worker_id, "before": before,
                                 "after": self.state.committed_global_step, "advanced": advanced,
                                 "ack_received_s": reply["received_s"], "commit_s": time.monotonic() - self.origin})
+            if replay is not None:
+                replay["commit_validation_s"] = time.monotonic() - validation_start
             for connection in self.connections:
                 connection.send_bytes(b"commit")
             safe = self._collect("safe", deadline)
@@ -1146,16 +1177,19 @@ class DistributedRuntime:
                 conn.send_bytes(b"prefix")
                 conn.send((offset, reference))
             replies = self._collect("drained", deadline)
+            retiring = time.monotonic()
             for rank in victims:
                 self.connections[rank].send_bytes(b"fault")
             for rank in victims:
                 self.processes[rank].join(30)
                 if self.processes[rank].exitcode != 86:
                     raise RuntimeError(f"rank {rank} did not exit at the communication safe point")
+            retire_s = time.monotonic() - retiring
             self.connections[0].send_bytes(b"detect")
             noticed, = self._collect("noticed", deadline, ranks=[0])
             result = {k:replies[0][k] for k in ("injection_s","actual_offset_s","exit_ready_s","prefix_microbatches")}
             result["detect_s"] = noticed["detected_s"] - result["injection_s"]
+            result["retire_s"] = retire_s
             return result
 
     def inspect_state(self):
@@ -1277,6 +1311,7 @@ class DistributedRuntime:
 
         if not isinstance(decision, PolicyDecision) or decision.candidate.execution is None:
             raise ValueError("recovery requires the unique selected Equation 8 execution plan")
+        chain = getattr(self.topology.config, "chain", False)
         ranks = self._failure_ranks(failure)
         if (decision.plan.generation != self.state.generation
                 or decision.plan.global_batch_size != self.state.global_batch_size):
@@ -1298,16 +1333,24 @@ class DistributedRuntime:
                         != stable_hash(asdict(self.topology.config))):
                     raise ValueError("dynamic recovery model config must match the plan profile")
                 validate_manifest(manifest, sources)
+                if chain:
+                    topology_start = time.monotonic()
                 target = DynamicTopology.from_plan(manifest.plan, self.topology.config,
                                                    state=new_state, assignments=manifest.assignments)
+                if chain:
+                    topology_end = time.monotonic()
             elif isinstance(execution, ReroutingPlan):
                 if execution.state != recovery:
                     raise ValueError("rerouting decision differs from live failure/state inventory")
+                if chain:
+                    topology_start = time.monotonic()
                 pipeline_ranks = tuple(tuple(dense[w.worker_id] if w is not None and w.worker_id in dense else None
                                              for w in row)
                                        for row in execution.state.pipeline_workers)
                 target = ReroutingTopology(new_state, self.topology.config, execution.state.layouts[0],
                                           execution.state.pipeline_micro_batches, pipeline_ranks)
+                if chain:
+                    topology_end = time.monotonic()
                 for inventory in recovery.inventories:
                     p, s = target.location(dense[inventory.worker.worker_id])
                     expected = {t for t in self._required if t.module_id in target.layouts[p][s]}
@@ -1323,11 +1366,13 @@ class DistributedRuntime:
             else:
                 store_spec = self.launcher.store_spec((self.directory.name+"-" if self.dtype=="bfloat16" else "")+f"generation-{new_state.generation}")
             began = time.monotonic()
-            if manifest is not None and getattr(target.config, "chain", False):
+            if manifest is not None and chain:
                 from .recovery import worker_transfers
                 transfers = worker_transfers(manifest)
             else:
                 transfers = None
+            if chain:
+                dispatch = time.monotonic()
             for rank in ranks:
                 self.connections[rank].send_bytes(b"recover" if self._debug_validate_state else b"resume")
                 payload = transfers[self.topology.ranks[rank]] if transfers is not None else manifest
@@ -1341,6 +1386,8 @@ class DistributedRuntime:
             for rank in ranks:
                 self.connections[rank].send_bytes(b"move")
             moved = self._collect("moved", deadline, ranks=ranks)
+            if chain:
+                transfer_check = time.monotonic()
             if manifest is not None:
                 if self._debug_validate_state:
                     validate_transfer_reports(manifest, moved)
@@ -1361,6 +1408,8 @@ class DistributedRuntime:
             for rank in ranks:
                 self.connections[rank].send_bytes(b"groups")
             staged = self._collect("staged", deadline, ranks=ranks)
+            if chain:
+                staged_check = time.monotonic()
             for row in staged:
                 expected = {t.parameter_name for t in self._required
                             if dense[row["worker"].worker_id] in target.module_owners[t.module_id]}
@@ -1370,9 +1419,13 @@ class DistributedRuntime:
                         or WorkerIdentity(**row["new_worker"]) != new_workers[dense[row["worker"].worker_id]]):
                     raise RuntimeError("staged training groups have the wrong survivor identity/backend")
             self._check_deadline("recovery", deadline)
+            if chain:
+                staged_validated = time.monotonic()
             for rank in ranks:
                 self.connections[rank].send_bytes(b"install")
             installed = self._collect("set", deadline, ranks=ranks)
+            if chain:
+                install_check = time.monotonic()
             if any(not r["released_after_ack"]
                    or WorkerIdentity(**r["new_worker"]) != new_workers[dense[r["worker"].worker_id]] for r in installed):
                 raise RuntimeError("survivor installation was not acknowledged")
@@ -1411,7 +1464,11 @@ class DistributedRuntime:
             # Keep metadata only. No tensor values or reference state enter recovery.
             for field in ("joined", "targets", "staged", "installed"):
                 result[field] = [dict(r, worker=asdict(r["worker"])) for r in result[field]]
-            if getattr(target.config, "chain", False):
+            if chain:
+                result["control_timing"] = dict(topology_build_s=topology_end-topology_start,
+                    preflight_end_s=began, dispatch_s=dispatch,
+                    transfer_validation_s=validated_s-transfer_check,
+                    staged_validation_s=staged_validated-staged_check, install_check_s=install_check)
                 self.recoveries.append(dict(policy=result["policy"], generation=new_state.generation))
             else:
                 self.recoveries.append(result)

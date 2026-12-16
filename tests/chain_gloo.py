@@ -1,6 +1,7 @@
 """Two real safe-point failures and recovery commits with synchronous CPU/Gloo."""
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -56,6 +57,24 @@ def main():
         assert result["status"] == "ok", result.get("failure_reason")
         assert [f["active_count"] for f in result["faults"]] == [3,2]
         assert all(s["batch_verified"] and s["loss_agrees"] for s in result["steps"])
+        for fault in result["faults"]:
+            step = result["steps"][fault["iteration"]-1]
+            parts = fault["commit_breakdown_s"]
+            assert fault["commit_interval_s"] == step["duration_s"]
+            assert abs(fault["residual_s"]) < .001, fault["residual_s"]
+            assert math.isclose(math.fsum(parts.values()) + fault["residual_s"], step["duration_s"])
+            assert fault["R_wall_s"] == step["end_s"] - fault["injection_s"]
+            assert fault["wall_minus_phase_sum_s"] == fault["R_wall_s"] - sum(fault["phases"].values())
+            assert parts["harness_staged_validation_s"] > 0 and parts["harness_event_write_s"] > 0
+            assert parts["harness_flush_s"] > 0 and parts["harness_commit_sync_s"] > 0
+            if fault["strategy"] == "rerouting":
+                assert parts["model_rebuild_s"] == parts["optimizer_rebuild_s"] == 0
+            else:
+                assert parts["model_rebuild_s"] > 0 and parts["optimizer_rebuild_s"] > 0
+                assert fault["worker_max_s"]["memory_allocate_s"] >= parts["memory_allocate_s"]
+            print(f"fault {fault['fault_index']} interval={step['duration_s']:.6f}s "
+                  f"harness={fault['harness_s']:.6f}s residual={fault['residual_s']:.9f}s")
+        assert any(f["worker_max_s"]["memory_allocate_s"] > 0 for f in result["faults"])
     print("GLOO CHAIN OK")
 
 

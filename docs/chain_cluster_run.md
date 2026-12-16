@@ -112,3 +112,12 @@ sha256sum -c *.tar.gz.sha256
 续跑仅跳过已有成功标记且归档校验通过的项。未完成的链在新目录从头运行，不拼接，不删除原目录。迁移、校准、预热或流水线 P2P 卡住或超时时立即停下并报告，保留 `RUN/logs/` 和原始记录，不继续补跑。
 
 异常清理时只取消已确认属于本次运行的 `jobid.step_id`。无法确认归属时只终止本次启动的 `srun` 进程。任何情况下都不取消整个共享作业。
+
+## 7. 恢复步墙钟对账
+
+在 `measurements/events.jsonl` 的 `chain_recovery` 或 `chain_summary.json` 的对应故障中，按 `sum(commit_breakdown_s.values()) + residual_s = commit_interval_s` 核对。残差保留正负号。计时从物理 rank 0 上一次提交到本次提交，控制器与 rank 0 同机，采用同一单调时钟。
+
+- `harness_s` 汇总分项中所有 `harness_` 项。事件序列化写入、刷新、控制器校验和各次等待分列。同步等待可能包含其他卡尚未完成的工作。`harness_staged_validation_s` 专指所有目标报告新组就绪后，控制器逐卡核验参数归属和进程身份的时间。上次提交后的写盘计入本次间隔，本次提交后的写盘归入下一间隔。
+- `model_rebuild_s` 和 `optimizer_rebuild_s` 分别计新布局的模型参数绑定和 AdamW 状态重建。`memory_allocate_s` 计接收张量分配，`memory_release_s` 计安装新状态时释放旧引用，`send_buffer_prepare_s` 计发送缓冲区准备。这些是主机调用墙钟，缓存分配器可能复用显存。未增加 GPU 同步或强制清空缓存。改道复用原状态，重建与迁移分配为零。
+- `worker_max_s` 给出跨卡单项最大值，便于识别 rank 0 本地无分配、其他卡有分配的情况。它与 `harness_s` 都不参与再次加总。
+- 原有 `phases` 为包含子阶段的旧计时。`R_wall_s` 仍从故障信号计至恢复提交，`wall_minus_phase_sum_s` 和 `unattributed_s` 仍按原有阶段计算。对账只加总 `commit_breakdown_s`，不从既有指标扣除 harness。

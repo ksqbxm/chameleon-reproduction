@@ -146,6 +146,22 @@ def _cost(steps, mark, phases, gbs):
                 wall_minus_phase_sum_s=residual, unattributed_s=residual)
 
 
+def _commit_breakdown(event, duration):
+    # Older Chameleon runs and SOFT have only the original inclusive PHASES.
+    if "commit_breakdown_s" not in event:
+        return {}
+    parts = event["commit_breakdown_s"]
+    residual = event["residual_s"]
+    harness = math.fsum(v for k, v in parts.items() if k.startswith("harness_"))
+    _check(all(math.isfinite(v) and v >= 0 for v in parts.values()), "invalid commit timer")
+    _check(math.isclose(event["commit_interval_s"], duration, abs_tol=1e-6)
+           and math.isclose(math.fsum(parts.values()) + residual, duration, abs_tol=1e-6)
+           and math.isclose(harness, event["harness_s"], abs_tol=1e-6),
+           "recovery timers do not match the commit interval")
+    return dict(commit_interval_s=duration, commit_breakdown_s=parts, residual_s=residual,
+                harness_s=harness, worker_max_s=event["worker_max_s"])
+
+
 def _measure(root, report, table):
     receipt = read(root / "measurements/shared_samples.json")
     plans, initial = table["events"], table["initial_layout"]
@@ -244,6 +260,7 @@ def _measure(root, report, table):
         spans = {p: phases[k][p] for p in PHASES}
         _check(all(math.isfinite(v) and v >= 0 for v in spans.values()), f"bad phase at fault {k}")
         data = _cost(window, mark, spans, gbs)
+        data.update(_commit_breakdown(phases[k], window[0]["duration_s"]))
         donors = waits[start]
         summary = dict(plan, strategy=strategy, status="selected",
                        active_victims=sorted(victims), idle_victims=sorted(failed-victims),
@@ -299,6 +316,11 @@ def _write_reports(root, report, provenance):
               "初始切分保留本仓 minimax 的同分规则。仅在副本切分一致、微批均分且有完整同段健康副本时考虑改道。"
               "以定时信号模拟故障检测，进程在通信安全点退出，未模拟 RCCL 集合通信中途被强杀。", ""]
     if report["faults"]:
+        if "commit_breakdown_s" in report["faults"][0]:
+            lines += ["## 恢复步计时", "",
+                      "相邻提交间隔等于 commit_breakdown_s 各项之和加 residual_s。"
+                      "harness_s 汇总其中的 harness_ 项，worker_max_s 是各工作进程的单项最大值，均不重复加总。"
+                      "原有 phases 和 R_wall 保持原口径。", ""]
         lines += ["## 恢复记录", "", "时间单位为秒。稳态步长取恢复步及两步余波后的 3–6 步中位数。",
                   "", "| 事件 | 提交步 | 故障卡 | 策略 | 活动卡 | R_wall | R_eq | 稳态步长 | 改道不可行原因 |",
                   "|---:|---:|---|---|---:|---:|---:|---:|---|"]

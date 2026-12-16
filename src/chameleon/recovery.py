@@ -3,6 +3,7 @@
 from copy import deepcopy
 from dataclasses import asdict
 import hashlib
+import time
 
 from .contracts import UnrecoverableStateError, stable_hash
 from .restorer import MigrationManifest, migration_cost_matrix, synchronization_rounds
@@ -107,7 +108,7 @@ def inspect_live_state(model, optimizer, committed_step, *, debug=True):
                                  for state in (states[p],)])
 
 
-def rebuild_stage(structure, modules, old_model, old_optimizer, target_tensors):
+def rebuild_stage(structure, modules, old_model, old_optimizer, target_tensors, *, timers=None):
     """Reuse local Parameter objects; allocate missing ones from received tensors only."""
     import torch
     from .model import PipelineStage
@@ -125,6 +126,8 @@ def rebuild_stage(structure, modules, old_model, old_optimizer, target_tensors):
                      else torch.nn.Parameter(value, requires_grad=template.requires_grad))
         parent_name, leaf = name.rsplit(".", 1)
         model.get_submodule(parent_name)._parameters[leaf] = parameter
+    if timers is not None:
+        timers["model_bound"] = time.monotonic()
     if mixed:
         from .mixed_precision import MasterAdam
         old_optimizer.close_hooks()
@@ -152,7 +155,8 @@ def worker_transfers(manifest):
     return views
 
 
-def transfer_state(manifest, identity, new_ranks, structure, model, optimizer, device, committed_step, *, debug=False):
+def transfer_state(manifest, identity, new_ranks, structure, model, optimizer, device, committed_step, *,
+                   debug=False, timers=None):
     """DSATUR P2P rounds over the survivor group; source memory remains held by caller."""
     import torch
     import torch.distributed as dist
@@ -163,17 +167,30 @@ def transfer_state(manifest, identity, new_ranks, structure, model, optimizer, d
     targets = {a.tensor.key: old[a.tensor.key] for a in manifest.actions
                if a.destination == identity and a.retained}
     sends, receives = [], []
+    if timers is not None:
+        exchanging = time.monotonic()
+        timers["exchange_start"] = exchanging
+        timers.update(memory_allocate_s=0., send_buffer_prepare_s=0., migration_barrier_s=0.,
+                      harness_transfer_evidence_s=0.)
     for row in manifest.migration_rounds:
         pending, buffers = [], []
         for action in row:
             tensor = action.tensor
             if action.source == identity:
+                if timers is not None:
+                    begin = time.monotonic()
                 value = old[tensor.key].detach().to(device=device).contiguous()
+                if timers is not None:
+                    timers["send_buffer_prepare_s"] += time.monotonic() - begin
                 peer = new_ranks[action.destination.worker_id]
                 pending.append(dist.P2POp(dist.isend, value, peer))
                 buffers.append((action, value, False))
             elif action.destination == identity:
+                if timers is not None:
+                    begin = time.monotonic()
                 value = torch.empty(tensor.shape, dtype=getattr(torch, tensor.dtype.removeprefix("torch.")), device=device)
+                if timers is not None:
+                    timers["memory_allocate_s"] += time.monotonic() - begin
                 peer = new_ranks[action.source.worker_id]
                 pending.append(dist.P2POp(dist.irecv, value, peer))
                 buffers.append((action, value, True))
@@ -181,19 +198,37 @@ def transfer_state(manifest, identity, new_ranks, structure, model, optimizer, d
             for request in dist.batch_isend_irecv(pending):
                 request.wait()
         for action, value, received in buffers:
+            if timers is not None:
+                begin = time.monotonic()
             actual = tensor_digest(value) if debug else None
             record = dict(key=list(action.tensor.key), source=action.source.worker_id,
                           destination=action.destination.worker_id, digest=actual,
                           tensor_bytes=action.tensor.nbytes)
+            if timers is not None:
+                timers["harness_transfer_evidence_s"] += time.monotonic() - begin
             if received:
                 # Standard non-capturable AdamW keeps its step scalar on CPU, including NCCL training.
                 targets[action.tensor.key] = value.cpu() if action.tensor.kind == "step" else value
                 receives.append(record)
             else:
                 sends.append(record)
+        if timers is not None:
+            begin = time.monotonic()
         dist.barrier()
+        if timers is not None:
+            timers["migration_barrier_s"] += time.monotonic() - begin
+    if timers is not None:
+        rebuilding = time.monotonic()
+        timers["state_exchange_s"] = (rebuilding - exchanging - timers["memory_allocate_s"]
+                                      - timers["send_buffer_prepare_s"] - timers["migration_barrier_s"]
+                                      - timers["harness_transfer_evidence_s"])
     slot = next(slot for slot, worker in manifest.assignments if worker == identity)
-    recovered, recovered_optimizer = rebuild_stage(structure, slot.modules, model, optimizer, targets)
+    recovered, recovered_optimizer = rebuild_stage(structure, slot.modules, model, optimizer, targets, timers=timers)
+    if timers is not None:
+        checking = time.monotonic()
+        bound = timers.pop("model_bound")
+        timers["model_rebuild_s"] = bound - rebuilding
+        timers["optimizer_rebuild_s"] = checking - bound
     inventory = adamw_inventory(recovered, recovered_optimizer, committed_global_step=committed_step)
     expected = {a.tensor for a in manifest.actions if a.destination == identity}
     if set(inventory) != expected:
@@ -208,8 +243,12 @@ def transfer_state(manifest, identity, new_ranks, structure, model, optimizer, d
         held.append(dict(key=list(key), digest=digest, unchanged=digest == before[key]))
     if any(not r["same_object"] for r in retained) or any(not r["unchanged"] for r in held):
         raise UnrecoverableStateError("source state changed before target ACK")
-    return recovered, recovered_optimizer, dict(manifest_id=manifest.manifest_id, sends=sends, receives=receives,
+    evidence = dict(manifest_id=manifest.manifest_id, sends=sends, receives=receives,
         retained=retained, held_before_ack=held, **inspect_live_state(recovered, recovered_optimizer, committed_step, debug=debug))
+    if timers is not None:
+        timers["evidence_ready"] = time.monotonic()
+        timers["harness_target_inventory_s"] = timers["evidence_ready"] - checking
+    return recovered, recovered_optimizer, evidence
 
 
 def validate_transfer_reports(manifest, reports, *, debug=True):

@@ -109,7 +109,7 @@ def validate_routing_reports(topology, state, reports):
 
 
 def train_rerouted_step(topology, rank, model, optimizer, pp_group, owner_groups,
-                        state, origin, capture_path, *, prefix=None):
+                        state, origin, capture_path, *, prefix=None, replay=None):
     import torch
     import torch.distributed as dist
     from .data import make_batch
@@ -121,8 +121,12 @@ def train_rerouted_step(topology, rank, model, optimizer, pp_group, owner_groups
     if prefix is not None:
         batches = tuple(row[:max(1, int(len(row)*prefix))] for row in batches)
     optimizer.zero_grad(set_to_none=True)
+    if replay is not None:
+        sync_start = time.monotonic()
     dist.barrier()
     _synchronize(device)
+    if replay is not None:
+        replay["step_sync_s"] = time.monotonic() - sync_start
     if origin is not None:
         start = time.monotonic()
     incoming, graphs, losses, consumed = {}, {}, {}, []
@@ -210,6 +214,8 @@ def train_rerouted_step(topology, rank, model, optimizer, pp_group, owner_groups
     count = sum(len(batches[p][mb]) for p, mb in losses)
     synced, allreduces, global_loss = _complete_update(topology, rank, model, optimizer, owner_groups,
                                                       tuple(losses.values()), count, origin)
+    if replay is not None:
+        replay["update_end_s"] = time.monotonic()
     if origin is not None:
         completed_s = time.monotonic() - origin
     pipeline, stage = topology.location(rank)

@@ -44,12 +44,11 @@ def step_receipt(key, host, job, step_id):
     return message + " " + hmac.digest(key.encode(), message.encode(), "sha256").hex()
 
 
-def watch(proc, job, nodes, key, confirmed, log_path):
+def watch(proc, job, nodes, key, confirmed):
     # Only trust the wrapper on this srun's own pipe. Never query all steps of a shared job.
-    with proc.stdout, log_path.open("a", encoding="utf-8", buffering=1) as log:
+    with proc.stdout:
         for line in proc.stdout:
             if not line.startswith("CHAMELEON_STEP "):
-                log.write(line)
                 print(line, end="", flush=True)
                 continue
             _, host, owner, step_id, _ = line.split()
@@ -58,15 +57,13 @@ def watch(proc, job, nodes, key, confirmed, log_path):
                     or not hmac.compare_digest(line.strip(), step_receipt(key, host, job, step_id))):
                 raise ValueError(f"invalid step receipt for job {job}")
             confirmed[job] = step_id
-            receipt = f"STEP {job}.{step_id} {','.join(nodes)}"
-            print(receipt, file=log)
-            print(receipt, flush=True)
+            print(f"STEP {job}.{step_id} {','.join(nodes)}", flush=True)
     code = proc.wait()
     if code or job not in confirmed:
         raise RuntimeError(f"srun {job}.{confirmed.get(job, '?')} exited {code}, check node logs")
 
 
-def cancel_running(processes, confirmed, cleanup):
+def cancel_running(processes, confirmed):
     # Another step can fail before a peer has even been allocated a step number.
     deadline = time.monotonic() + 2
     while any(p.poll() is None and j not in confirmed for j, p in processes.items()) and time.monotonic() < deadline:
@@ -77,12 +74,10 @@ def cancel_running(processes, confirmed, cleanup):
         target = f"{job}.{confirmed.get(job, '')}"
         if re.fullmatch(r"[1-9][0-9]*\.[0-9]+", target):
             try:
-                cleanup[job] = "scancel_step_term"
                 subprocess.run(["scancel", "--signal=TERM", target], stdin=subprocess.DEVNULL, check=True, timeout=10)
                 continue
             except (OSError, subprocess.SubprocessError) as error:
                 print(f"Cannot cancel {target}: {error}", file=sys.stderr)
-        cleanup[job] = "terminate_srun"
         proc.terminate()
     # Slurm TERM lets the node-local trap clean only the container it owns.
     deadline = time.monotonic() + 30
@@ -111,12 +106,12 @@ def launch(root, cfg, placement):
     cross_job_smoke = cfg.get("sequence_id") == "smoke" and len(groups) == 2
     key = secrets.token_hex(32)
     env = dict(os.environ, CHAMELEON_CHAIN_KEY=key)
-    processes, confirmed, cleanup = {}, {}, {}
-    interrupted = None
+    processes, confirmed = {}, {}
+    interrupted = False
 
-    def stop(signum, _frame):
+    def stop(*_):
         nonlocal interrupted
-        interrupted = signal.Signals(signum).name
+        interrupted = True
 
     signals = [signal.SIGTERM, signal.SIGINT]
     if hasattr(signal, "SIGHUP"):
@@ -139,9 +134,9 @@ def launch(root, cfg, placement):
                     if cross_job_smoke:
                         command.append("--cross-job-smoke")
                     proc = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, start_new_session=True,
-                                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+                                            stdout=subprocess.PIPE, text=True, errors="replace")
                     processes[job] = proc
-                    pending.add(pool.submit(watch, proc, job, nodes, key, confirmed, root / "logs" / f"srun-{job}.log"))
+                    pending.add(pool.submit(watch, proc, job, nodes, key, confirmed))
                 while pending:
                     done, pending = wait(pending, timeout=.25, return_when=FIRST_COMPLETED)
                     for future in done:
@@ -151,15 +146,13 @@ def launch(root, cfg, placement):
                     if len(confirmed) < len(groups) and time.monotonic() >= deadline:
                         raise TimeoutError("Slurm step registration timed out")
             except BaseException:
-                cancel_running(processes, confirmed, cleanup)
+                cancel_running(processes, confirmed)
                 raise
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
         for row in placement.values():
-            job = row["jobid"]
-            row.update(step_id=confirmed.get(job), exit_code=processes[job].poll() if job in processes else None,
-                       launcher_signal=interrupted, cleanup_requested=cleanup.get(job))
+            row["step_id"] = confirmed.get(row["jobid"])
 
 
 def on_node(args, hosts):

@@ -1,11 +1,8 @@
 """Exercise Slurm launch and cleanup with local pipes and process doubles only."""
 from io import StringIO
-import json
 from pathlib import Path
-import signal
 import subprocess
 import sys
-import tarfile
 import tempfile
 from threading import Event
 import unittest
@@ -15,17 +12,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import launch_chain as launcher
 import cross_job_smoke as smoke
-import chain_run
 
 
 class ChainLaunchTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name) / "run"
-        self.root.mkdir()
+        self.root = Path(tmp.name)
         (self.root / "config.json").touch()
-        (self.root / "logs").mkdir()
         self.placement = {"c": dict(jobid="20", ip="10.0.0.3"),
                           "b": dict(jobid="10", ip="10.0.0.2"),
                           "a": dict(jobid="20", ip="10.0.0.1")}
@@ -54,12 +48,7 @@ class ChainLaunchTests(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("--nodelist")+1], "a,b,c")
             self.assertEqual(call.kwargs["env"]["CHAMELEON_CHAIN_KEY"], "shared-key")
             self.assertEqual(call.kwargs["stdin"], subprocess.DEVNULL)
-            self.assertEqual(call.kwargs["stderr"], subprocess.STDOUT)
         self.assertEqual([self.placement[h]["step_id"] for h in self.cfg["nodes"]], ["0", "7", "0"])
-        for row in self.placement.values():
-            self.assertEqual(row["exit_code"], 0)
-            self.assertIsNone(row["launcher_signal"])
-            self.assertIsNone(row["cleanup_requested"])
         self.cancel.assert_not_called()
 
     def test_cross_job_probe_runs_in_both_containers_and_failure_blocks_agent(self):
@@ -115,54 +104,6 @@ class ChainLaunchTests(unittest.TestCase):
         peer.terminate.assert_not_called()
         failed.terminate.assert_not_called()
 
-    def test_exit_143_preserves_first_task_and_distinguishes_peer_cleanup(self):
-        stopped = Event()
-        peer = self.step("a", "20", "3", code=None)
-        peer.wait.side_effect = lambda timeout=None: 143 if stopped.wait(5) else 1
-        peer.poll.side_effect = lambda: 143 if stopped.is_set() else None
-        self.cancel.side_effect = lambda *args, **kwargs: stopped.set()
-        failed = self.step("b", "10", "7", code=143)
-        task = "srun: error: b: task 0: Exited with exit code 143"
-        failed.stdout = StringIO(failed.stdout.getvalue() + task + "\nsrun: Terminating StepId=10.7\n")
-        self.popen.side_effect = [peer, failed]
-        with self.assertRaisesRegex(RuntimeError, "10.7 exited 143"):
-            launcher.launch(self.root, self.cfg, self.placement)
-        log = (self.root / "logs/srun-10.log").read_text()
-        self.assertIn(task, log)
-        self.assertNotIn("CHAMELEON_STEP", log)
-        self.assertNotIn("shared-key", log)
-        self.assertIsNone(self.placement["b"]["cleanup_requested"])
-        self.assertEqual(self.placement["a"]["cleanup_requested"], "scancel_step_term")
-        self.assertEqual({r["exit_code"] for r in self.placement.values()}, {143})
-        run = dict(self.cfg, commit="a"*40, jobid="10,20", estimate_minutes=45, margin_minutes=30)
-        chain_run.record_placement(self.root, run, self.placement, {})
-        with patch.object(chain_run, "check_space"):
-            chain_run.archive_run(self.root)
-        archive = self.root.with_name(self.root.name + ".tar.gz")
-        with tarfile.open(archive) as bundle:
-            meta = json.load(bundle.extractfile(self.root.name + "/provenance.json"))
-            self.assertEqual(meta["slurm"]["b"]["exit_code"], 143)
-            self.assertIn(task, bundle.extractfile(self.root.name + "/logs/srun-10.log").read().decode())
-
-    def test_launcher_sigterm_is_recorded_separately_from_step_exit(self):
-        stopped = Event()
-        step = self.step("a", "20", "3", code=None)
-        step.wait.side_effect = lambda timeout=None: 143 if stopped.wait(5) else 1
-        step.poll.side_effect = lambda: 143 if stopped.is_set() else None
-        self.cancel.side_effect = lambda *args, **kwargs: stopped.set()
-        self.popen.return_value = step
-        placement = {"a": self.placement["a"]}
-
-        def interrupt(pending, **kwargs):
-            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
-            return set(), pending
-
-        with patch.object(launcher, "wait", interrupt), self.assertRaises(InterruptedError):
-            launcher.launch(self.root, dict(self.cfg, nodes=["a"], world_size=8), placement)
-        self.assertEqual(placement["a"]["launcher_signal"], "SIGTERM")
-        self.assertEqual(placement["a"]["cleanup_requested"], "scancel_step_term")
-        self.assertEqual(placement["a"]["exit_code"], 143)
-
     def test_untrusted_receipts_never_authorize_scancel(self):
         for line in ("", launcher.step_receipt("wrong-key", "a", "20", "3"),
                      launcher.step_receipt("shared-key", "a", "20", "batch"),
@@ -175,8 +116,8 @@ class ChainLaunchTests(unittest.TestCase):
                 proc.poll.return_value = None
                 confirmed = {}
                 with self.assertRaises((ValueError, RuntimeError)):
-                    launcher.watch(proc, "20", ["a"], "shared-key", confirmed, self.root / "probe.log")
-                launcher.cancel_running({"20": proc}, confirmed, {})
+                    launcher.watch(proc, "20", ["a"], "shared-key", confirmed)
+                launcher.cancel_running({"20": proc}, confirmed)
                 self.cancel.assert_not_called()
                 proc.terminate.assert_called_once_with()
 

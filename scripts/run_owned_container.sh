@@ -28,6 +28,14 @@ cleanup() {
     fi
     rm -f -- "$file"
     rmdir -- "$dir"
+    # Preserve the distinction between a signalled host wrapper and a Docker
+    # client returning the same status. Do not infer who sent the signal.
+    if [[ -n ${CHAMELEON_CHAIN_KEY:-} ]] && (( status == 143 || status == 130 )); then
+        local source=docker_wait
+        if (( signal == 143 )); then source=wrapper_SIGTERM; fi
+        if (( signal == 130 )); then source=wrapper_SIGINT; fi
+        printf 'CHAMELEON_EXIT node=%s status=%s source=%s\n' "${SLURMD_NODENAME:-unknown}" "$status" "$source" >&2 || true
+    fi
     exit "$status"
 }
 stop() {

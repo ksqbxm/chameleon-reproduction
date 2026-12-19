@@ -31,6 +31,7 @@ cid=$(printf '%064x' "$id")
 printf %s "$cid" > "$file"
 touch "$id.ready"
 if [[ $mode == fail ]]; then exit 17; fi
+if [[ $mode == docker_term ]]; then exit 143; fi
 if [[ $mode == ok ]]; then exit 0; fi
 while [[ ! -e $cid.stop ]]; do sleep .02; done
 """, encoding="utf8", newline="\n")
@@ -38,6 +39,7 @@ while [[ ! -e $cid.stop ]]; do sleep .02; done
     script = """
 set -eum
 export PATH="$PWD:$PATH" TMPDIR="$PWD"
+export CHAMELEON_CHAIN_KEY=test-only SLURMD_NODENAME=node7
 wrapper=$1
 run() { bash "$wrapper" --rm --init "$1" "$2" 'argument with spaces'; }
 until_file() {
@@ -48,6 +50,7 @@ run 1 ok
 rc=0; run 6 bad_cid || rc=$?; [[ $rc == 1 ]]
 rc=0; run 2 fail || rc=$?; [[ $rc == 17 ]]
 rc=0; run 3 create_failure || rc=$?; [[ $rc == 19 ]]
+rc=0; run 7 docker_term || rc=$?; [[ $rc == 143 ]]
 # Direct background shell processes have individual PIDs and handle SIGINT with job control on.
 bash "$wrapper" --rm --init 4 late 'argument with spaces' & p4=$!
 bash "$wrapper" --rm --init 5 live 'argument with spaces' & p5=$!
@@ -58,8 +61,12 @@ kill -0 "$p5"; [[ ! -e $(printf '%064x' 5).stop ]]
 kill -INT "$p5"
 rc=0; wait "$p5" || rc=$?; [[ $rc == 130 ]]
 """
-    subprocess.run(["bash", "-c", script, "bash", WRAPPER.as_posix()], cwd=tmp_path, check=True, timeout=30)
-    assert sorted((tmp_path / "removed").read_text().splitlines()) == [f"{x:064x}" for x in (1, 2, 4, 5)]
+    result = subprocess.run(["bash", "-c", script, "bash", WRAPPER.as_posix()], cwd=tmp_path, check=True,
+                            timeout=30, stderr=subprocess.PIPE, text=True)
+    for status, source in ((143, "docker_wait"), (143, "wrapper_SIGTERM"), (130, "wrapper_SIGINT")):
+        assert f"CHAMELEON_EXIT node=node7 status={status} source={source}" in result.stderr
+    assert "test-only" not in result.stderr
+    assert sorted((tmp_path / "removed").read_text().splitlines()) == [f"{x:064x}" for x in (1, 2, 4, 5, 7)]
     assert not any(p.is_dir() for p in tmp_path.iterdir())
 
 def test_agent_failure_reaches_launcher(tmp_path):

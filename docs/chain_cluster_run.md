@@ -113,6 +113,10 @@ sha256sum -c *.tar.gz.sha256
 
 异常清理时只取消已确认属于本次运行的 `jobid.step_id`。无法确认归属时只终止本次启动的 `srun` 进程。任何情况下都不取消整个共享作业。
 
+中断后先查看每个作业的 `logs/srun-作业号.log`，其中保留首条任务报错和 Slurm 取消记录。对照 `provenance.json` 中 `slurm` 下的 `exit_code`、`launcher_signal` 和 `cleanup_requested`。退出码按 step 记录，同一步内各节点共享。后两项分别表示登录端启动器收到的信号和它请求的清理动作，空值表示未记录到相应动作。
+
+若日志出现 `CHAMELEON_EXIT`，`wrapper_SIGTERM` 和 `wrapper_SIGINT` 表示节点运行脚本收到了对应信号，`docker_wait` 表示等待 Docker 客户端返回时拿到了 143 或 130。单凭退出码无法确认信号发送者，需对照同一时段的 Slurm 记账及节点服务日志。
+
 ## 7. 恢复步墙钟对账
 
 在 `measurements/events.jsonl` 的 `chain_recovery` 或 `chain_summary.json` 的对应故障中，按 `sum(commit_breakdown_s.values()) + residual_s = commit_interval_s` 核对。残差保留正负号。计时从物理 rank 0 上一次提交到本次提交，控制器与 rank 0 同机，采用同一单调时钟。

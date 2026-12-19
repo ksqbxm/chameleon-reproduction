@@ -90,6 +90,18 @@ class ChainLaunchTests(unittest.TestCase):
         self.assertIn("CHAMELEON_CONTROLLER_HOST=10.0.0.1", command)
         self.assertIn("CHAMELEON_CHAIN_KEY", command)
 
+    def test_docker_channel_limit_only_for_256_global_ranks(self):
+        args = Mock(jobid="10", node="10.0.0.1", output_dir=self.root, cache_dir=self.root, image="test")
+        env = dict(SLURM_JOB_ID="10", SLURM_STEP_ID="7", SLURM_PROCID="1", SLURM_NNODES="2")
+        for world in (256, 128, 64, 16):
+            hosts = [f"n{i:02d}" for i in range(world // 8)]
+            with self.subTest(world=world), patch.dict(launcher.os.environ, env, SLURMD_NODENAME=hosts[-1]), \
+                    patch.object(launcher.os, "execvp") as execute:
+                launcher.on_node(args, hosts)
+                cmd = execute.call_args.args[1]
+                flags = [v for k, v in zip(cmd, cmd[1:]) if k == "-e" and v.startswith("NCCL_MAX_NCHANNELS")]
+                self.assertEqual(flags, ["NCCL_MAX_NCHANNELS=16"] if world == 256 else [])
+
     def test_failed_step_cancels_only_running_peer(self):
         peer = self.step("a", "20", "3", code=None)
         failed = self.step("b", "10", "7", code=23)

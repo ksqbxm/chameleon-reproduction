@@ -170,6 +170,9 @@ def on_node(args, hosts):
                     CHAMELEON_CONTROLLER_HOST=args.node, CHAMELEON_CONTROL_DIR=str(out / "control"),
                     CHAMELEON_NODE_INDEX=str(index), CHAMELEON_NODE_HOST=host, CHAMELEON_IMAGE=args.image,
                     TRITON_CACHE_DIR="/tmp/chameleon/triton", TORCHINDUCTOR_CACHE_DIR="/tmp/chameleon/inductor")
+    # Match SOFT and ResiHP using the full host list across Slurm steps.
+    if len(hosts) * 8 == 256:
+        settings["NCCL_MAX_NCHANNELS"] = "16"
     # Only mount this run writable. The wrapper cleans up precisely its own Docker CID.
     command = ["bash", str(SCRIPT.with_name("run_owned_container.sh")), "--rm", "--init",
                "--network=host", "--ipc=host", "--shm-size=64G", "--privileged",

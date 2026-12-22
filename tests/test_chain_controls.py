@@ -1,0 +1,82 @@
+"""Model size is the only workload change for each scale's A-11 chain."""
+
+import contextlib
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import chain_run
+
+from chameleon.chain_data import sha, verify_cache
+
+
+class ModelGrid(unittest.TestCase):
+    def setUp(self):
+        self.spec = chain_run.read(chain_run.REPO / "configs/chain_14b.json")
+        self.jobs = ["--expect-sha", "a" * 40, "--jobids", "10,20"]
+
+    def test_only_dimensions_vary_at_fixed_scale(self):
+        for world, name in ((64, "A-11-w64"), (128, "A-11-w128"), (256, "A-11")):
+            base = chain_run.scale_config(self.spec, world)
+            trace = chain_run.load_stream(base, name)
+            for model, dimensions in (("8b", (36, 4096, 12288, 32)), ("14b", (40, 5120, 17408, 40)),
+                                      ("27b", (64, 5120, 20480, 64)), ("32b", (64, 5120, 25600, 64))):
+                args, size, cases = chain_run.parse_args(["primary", "--world-size", str(world),
+                                                         "--only", name, "--model", model, *self.jobs])
+                self.assertEqual((size, cases), (world, (name,)))
+                cfg = chain_run.scale_config(self.spec, size, model=args.model)
+                layers, hidden, ffn, heads = dimensions
+                self.assertEqual(cfg, dict(base, model=model, num_layers=layers, hidden_size=hidden,
+                                           ffn=ffn, num_heads=heads))
+                self.assertEqual(chain_run.load_stream(cfg, name), trace)
+                self.assertEqual(len(trace["events"]), world // 8)
+
+    def test_default_and_disallowed_cases(self):
+        args, _, cases = chain_run.parse_args(self.jobs)
+        self.assertEqual((args.model, cases), ("14b", ("A-11", "B-11")))
+        for action in (["smoke"], ["primary"], ["--only", "B-11"], ["errorbars"]):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                chain_run.parse_args([*action, "--model", "32b", *self.jobs])
+
+    def test_resume_must_match_model(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            suite = root / "chameleon-chain-w256-8b-old"
+            suite.mkdir()
+            chain_run.save(suite / "suite.json", dict(commit="a" * 40, world_size=256, model="8b", cases=["A-11"]))
+            argv = ["chain_run.py", "--model", "32b", "--only", "A-11", "--resume", str(suite), *self.jobs]
+            with patch.object(sys, "argv", argv), patch("socket.gethostname", return_value="zz-login02"), \
+                    patch.dict("os.environ", TMUX="test"), patch.multiple(chain_run, RUNS=root, check_space=lambda: None,
+                                                                        check_checkout=lambda _: None), \
+                    self.assertRaisesRegex(ValueError, "same commit, model"):
+                chain_run.main()
+
+    def test_shared_cache_is_always_the_14b_export(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            files = {}
+            for key in ("tokens", "labels", "loss_mask", "position_ids", "sample_ids"):
+                path = root / (key + ".npy")
+                path.touch()
+                files[key] = sha(path)
+            for name in ("effective.json", "manifest.json", "t0_diff.json", "samples.json"):
+                (root / name).touch()
+            cfg = chain_run.scale_config(self.spec, 64, model="32b")
+            cfg.update(cache=folder, sample_cycle=128)
+            for source in ("14b", "32b"):
+                ref = dict(model_name=source, seed=1234, gbs=128, padded_vocab_size=152576, split="98,1,1")
+                meta = dict(reference_contract=ref, seq=2048, files=files, count=128, batch_sha256=["one"])
+                (root / "cache.json").write_text(json.dumps(meta))
+                sums = root / "SHA256SUMS"
+                sums.write_text("".join(f"{sha(p)}  {p.name}\n" for p in root.iterdir() if p != sums))
+                cfg.update(sums_sha256=sha(sums), cache_sha256=sha(root / "cache.json"))
+                if source == "14b":
+                    self.assertEqual(verify_cache(cfg)["count"], 128)
+                else:
+                    with self.assertRaisesRegex(ValueError, "sample contract"):
+                        verify_cache(cfg)

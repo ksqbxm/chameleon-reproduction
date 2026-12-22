@@ -40,7 +40,8 @@ def verify_cache(cfg):
     if errors:
         raise ValueError("\n".join(errors))
     meta = json.loads((root / "cache.json").read_bytes())
-    expected = dict(model_name=cfg["model"], seed=cfg["seed"], gbs=128,
+    # The cache was exported once with the 14B tokenizer contract for every size.
+    expected = dict(model_name="14b", seed=cfg["seed"], gbs=128,
                     padded_vocab_size=cfg["vocab_size"], split="98,1,1")
     if (any(meta["reference_contract"].get(k) != v for k, v in expected.items())
             or meta["count"] != cfg["sample_cycle"] or meta["seq"] != cfg["sequence_length"]

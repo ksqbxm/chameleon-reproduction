@@ -3,6 +3,10 @@ import hashlib
 import json
 from pathlib import Path
 
+from .eval_config import MODELS
+
+# The 27B sweep point is a custom 32B-shaped model with narrower FFNs.
+CHAIN_MODELS = {**MODELS, "27b": (64, 5120, 20480, 64)}
 
 # SOFT 5358fc663b423f0dee5a85ab2128abdc1b8bc2c0, experiments/e2e_eval/faults/v2
 MANIFEST_SHA256 = "5dd13dc5708ba05c4221e51b0a39cfe5e45f7c41fea0d6a9dfcf70da9bf2d13f"
@@ -13,9 +17,14 @@ GROUPS = {
 }
 
 
-def scale_config(spec, world_size):
+def scale_config(spec, world_size, *, model="14b"):
     cfg = dict(spec, world_size=world_size)
     cfg.update(cfg.pop("scales")[str(world_size)])
+    if model != "14b":
+        if world_size not in GROUPS or model not in CHAIN_MODELS:
+            raise ValueError("the scaled smoke stays on the original 14B preset")
+        layers, hidden, ffn, heads = CHAIN_MODELS[model]
+        cfg.update(model=model, num_layers=layers, hidden_size=hidden, ffn=ffn, num_heads=heads)
     if cfg["pp"] * cfg["dp"] != world_size or cfg["gbs"] != 128 * cfg["dp"]:
         raise ValueError("inconsistent TP1 scale")
     return cfg

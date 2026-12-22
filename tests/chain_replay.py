@@ -1,4 +1,4 @@
-"""CPU-only 152-event planner check. The fixture is never a production profile."""
+"""CPU-only planner check. The fixture is never a production profile."""
 
 import argparse
 from dataclasses import asdict
@@ -51,7 +51,7 @@ def fixture(config, rows, cal):
             dtype = "torch.bfloat16" if kind == "parameter" else "torch.float32"
             tensors[p.module_id].append(StateTensor(p.name, p.module_id, kind, shape, dtype,
                                                     p.nbytes if kind == "parameter" else size))
-    identity = dict(config_hash=stable_hash(asdict(config)), model_hash="cal14-cpu-fixture",
+    identity = dict(config_hash=stable_hash(asdict(config)), model_hash="cpu-fixture",
                     module_order=tuple(modules), module_parameter_bytes={r["name"]: r["weights"] for r in rows})
     profile = dict(schema_version=4, metrics=metrics, identity=identity,
                    steps=[dict(step_id=1, trace=[], memory=dict(kind="fixture", modules=modules))],
@@ -66,7 +66,11 @@ def replay(name, events, spec, cal):
     profile, tensor_map = fixture(config, rows, cal)
     required = tuple(t for ts in tensor_map.values() for t in ts)
     stages = topology.layouts[0]
-    assert [sum(m.startswith("blocks.") for m in stage) for stage in stages] == [1]*27 + [3]*4 + [1]
+    layers = [sum(m.startswith("blocks.") for m in stage) for stage in stages]
+    assert min(layers) >= 1 and sum(layers) == spec["num_layers"] and len(layers) == 32
+    if spec["model"] == "14b":
+        assert layers == [1]*27 + [3]*4 + [1]
+    print(name, spec["model"], "PP layers", layers, flush=True)
     steady, transient = (int(spec[k]*2**30) for k in ("budget_gib", "transient_gib"))
     world, cache = spec["world_size"], PlanCache()
     alive = set(range(world))
@@ -109,11 +113,31 @@ def replay(name, events, spec, cal):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cal14", required=True, type=Path)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--cal14", type=Path)
+    source.add_argument("--control-calibration", type=Path, help="SOFT 8B/32B sync library JSON for an A-11 fixture")
+    parser.add_argument("--world-size", type=int, choices=GROUPS)
+    parser.add_argument("--control-27b", action="store_true",
+                        help="exercise custom 27B ownership using the 32B timing fixture only")
     args = parser.parse_args()
-    data = args.cal14.read_bytes()
-    assert hashlib.sha256(data).hexdigest() == "fa29c191626153005666db2869ba6398cdc89363d2abff0bcfe8cd18c7571285"
+    if not __debug__ or bool(args.world_size) != bool(args.control_calibration):
+        parser.error("enable assertions and give --world-size with --control-calibration only")
+    data = (args.cal14 or args.control_calibration).read_bytes()
     cal = json.loads(data)
+    model = cal["model_name"] if args.control_calibration else "14b"
+    if args.control_calibration:
+        assert model in ("8b", "32b")
+    expected = {
+        "8b": "cebff1e61e2f6966166155300c596f9e8899521dd9a4a97feea71c17c1003dd3",
+        "14b": "fa29c191626153005666db2869ba6398cdc89363d2abff0bcfe8cd18c7571285",
+        "32b": "c350833c3fdaa93fa1b3ad35de6038ef61b52d298db034bb5d8a0ee917bf3968",
+    }
+    assert hashlib.sha256(data).hexdigest() == expected[model]
+    if args.control_27b:
+        if model != "32b":
+            parser.error("--control-27b requires the 32B timing fixture")
+        model = "27b"
+        print("Custom 27B structural check only. Timing fixture from 32B.")
     spec = json.loads((ROOT / "configs/chain_14b.json").read_bytes())
     size = cal["comm"]["boundary_payload_bytes"]
     seconds = size/cal["comm"]["p2p_inter_bytes_per_s"] + cal["comm"]["link_inter_us"]/1e6
@@ -124,9 +148,10 @@ def main():
     with patch("chameleon.estimators.validate_snapshot", new=lambda *_: None), \
             patch("chameleon.restorer.validate_snapshot", new=lambda *_: None), \
             patch("chameleon.restorer.calibration_times_s", new=lambda _: (curve, 0.)):
-        for world in (64, 128, 256):
-            cfg = scale_config(spec, world)
-            for group in GROUPS[world].values():
+        for world in ([args.world_size] if args.world_size else GROUPS):
+            cfg = scale_config(spec, world, model=model)
+            groups = [GROUPS[world]["primary"][:1]] if args.world_size else GROUPS[world].values()
+            for group in groups:
                 for name in group:
                     singles, nodes = (world//16, max(1, world//128)) if name.startswith("B-") else (world//8, 0)
                     events = load_stream(cfg, name)["events"]
@@ -134,7 +159,7 @@ def main():
                     assert sum(e["kind"] == "node_failure" for e in events) == nodes
                     replay(name, events, cfg, cal)
                     count += len(events)
-    assert count == 152
+    assert count == (args.world_size//8 if args.world_size else 152)
     print("CPU chain planning OK:", count, "events (estimated GiB, not measured peaks)")
 
 

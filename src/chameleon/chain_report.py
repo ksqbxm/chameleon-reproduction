@@ -7,9 +7,8 @@ from collections import defaultdict
 from pathlib import Path
 
 from .chain_data import digest, sha, verify_batch
-from .chain_faults import resolve_event
+from .chain_faults import BURST_SHA256, load_stream, resolve_event
 from .eval_io import read, save
-
 
 PHASES = ("detect_s", "abort_s", "decide_s", "world_rebuild_s", "group_build_s",
           "state_transfer_s", "barrier_s", "recovery_step_wall_s")
@@ -173,7 +172,11 @@ def _measure(root, report, table):
     if not soft_smoke and report["sequence_sha256"]:
         path = root / "sequence.json"
         _check(sha(path) == report["sequence_sha256"], "wrong frozen sequence digest")
-        sequence = read(path)
+        if report.get("fault_stream_version") == 3:
+            _check(report["sequence_sha256"] == BURST_SHA256, "unpinned burst contract")
+            sequence = load_stream(report, table["sequence_id"])
+        else:
+            sequence = read(path)
         draws = sequence["events"]
         _check(sequence["sequence_id"] == table["sequence_id"] and len(draws) == report["planned_faults"],
                "wrong frozen sequence or event count")
@@ -364,6 +367,8 @@ def reduce_run(root, table, provenance=None, failure=None):
                                        mid_collective_kill=False,
                                        synthetic=table["model"] == "synthetic"),
                   status="ok", failed_fault_index=None, errors=[], steps=[], faults=[])
+    if table.get("fault_stream_version") == 3:
+        report["fault_stream_version"] = 3
     save(root / "measurements/decision_table.json", table)
     causes = [str(failure)] if failure else []
     try:

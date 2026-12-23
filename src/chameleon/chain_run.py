@@ -3,12 +3,12 @@ import argparse
 import json
 import math
 import os
-from pathlib import Path
 import statistics
 import time
+from pathlib import Path
 
 from .chain_data import verify_arrays, verify_batch
-from .chain_faults import resolve_event
+from .chain_faults import BURST_SHA256, load_stream, resolve_event
 from .contracts import ClusterState, FailureEvent, WorkerIdentity, stable_hash
 from .decision_center import DecisionCenter
 from .eval_config import layout_costs, partition
@@ -187,7 +187,7 @@ def runtime(topo, directory, cfg, launcher=None, profile=False):
 
 def fit_profile(topo, directory, cfg, launcher=None):
     from .eval_profile import compose
-    from .transfer_calibration import run_transfer_calibration, cross_node_calibration
+    from .transfer_calibration import cross_node_calibration, run_transfer_calibration
     sizes = (4, 65536, 16 << 20, 256 << 20, 1 << 30) if launcher else (4, 1024, 65536)
     cal = [run_transfer_calibration("cuda" if launcher else "cpu", tensor_bytes=sizes,
                                     artifact_dir=str(directory), external_output=True,
@@ -386,6 +386,11 @@ def main():
     verify_arrays(cfg)
     initial = topology(cfg)
     table = {k: cfg[k] for k in ("model","sequence_id","sequence_sha256","gbs","budget_gib","mtti_s","lr_decay_iters")}
+    if cfg["sequence_id"].startswith("S"):
+        expected = load_stream(cfg, cfg["sequence_id"])["events"]
+        if cfg["sequence_sha256"] != BURST_SHA256 or cfg["events"] != expected:
+            raise ValueError("fixed training events differ from the pinned burst contract")
+        table["fault_stream_version"] = 3
     table.update(initial_layout=layout(initial), planned_faults=len(cfg["events"]), events=[],
                  padded_vocab_size=cfg["vocab_size"], sample_cycle=cfg["sample_cycle"])
     provenance = {k: cfg[k] for k in ("commit", "nodes", "jobid", "image", "sequence_sha256", "cache_sha256")}

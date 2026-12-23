@@ -2,7 +2,6 @@
 import argparse
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import socket
@@ -11,18 +10,22 @@ import sys
 import tarfile
 import tempfile
 import time
+from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 RUNS = Path("/public/home/qianyj1/harry/lxh/e2e_runs")
 sys.path.insert(0, str(REPO / "src"))
-from chameleon.chain_data import sha, verify_cache
-from chameleon.chain_faults import GROUPS, load_stream, scale_config
-from chameleon.eval_io import read, save
-from chameleon.chain_slurm import select_nodes
 from launch_chain import launch
 
+from chameleon.chain_data import sha, verify_cache
+from chameleon.chain_faults import GROUPS, burst_contract, load_stream, scale_config
+from chameleon.chain_slurm import select_nodes
+from chameleon.eval_io import read, save
 
-def estimated_minutes(name, world):
+
+def estimated_minutes(name, world, model="14b"):
+    if name.startswith("S"):
+        return {"8b": 45, "14b": 60, "32b": 90}[model]
     if name in ("smoke", "t0"):
         return 45 if name == "smoke" else 20
     a, b = {64: (65, 55), 128: (90, 65), 256: (140, 100)}[world]
@@ -128,6 +131,7 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("smoke", "t0", "primary", "errorbars"), nargs="?")
     parser.add_argument("--world-size", type=int, choices=GROUPS, help="default 256, omit for smoke")
+    parser.add_argument("--model", choices=("8b", "14b", "32b"), default="14b")
     parser.add_argument("--only", help="one stream at the selected world size")
     parser.add_argument("--expect-sha", required=True)
     jobs = parser.add_mutually_exclusive_group(required=True)
@@ -155,9 +159,13 @@ def parse_args(argv=None):
     cases = groups.get(action, (action,))
     if args.only is not None:
         eligible = groups.get(action, ()) if args.action else sum(groups.values(), ())
+        if action == "primary" and args.only.startswith("S"):
+            eligible = burst_contract()["scales"][str(world)]["cases"]
         if args.only not in eligible:
             parser.error("--only must belong to the selected world size and group")
         cases = (args.only,)
+    if args.model != "14b" and not cases[0].startswith("S"):
+        parser.error("8b and 32b require --only S8, S16 or S32 for the selected world size")
     return args, world, cases
 
 
@@ -167,7 +175,7 @@ def main():
         raise SystemExit("start the runner inside tmux on zz-login02")
     check_checkout(args.expect_sha)
     check_space()
-    cfg = scale_config(read(REPO / "configs/chain_14b.json"), world)
+    cfg = scale_config(read(REPO / "configs/chain_14b.json"), world, model=args.model)
     cfg["commit"] = args.expect_sha
     # Validate the whole group before opening any Slurm step, including check_idle.
     for name in cases:
@@ -179,11 +187,13 @@ def main():
             raise ValueError("--resume must reference a Chameleon suite")
         previous = read(suite / "suite.json")
         if (previous["commit"] != args.expect_sha or previous["world_size"] != world
+                or previous.get("model", "14b") != args.model
                 or not set(cases) <= set(previous["cases"])):
-            raise ValueError("--resume requires the same commit, world size and original cases")
+            raise ValueError("--resume requires the same commit, model, world size and original cases")
     else:
-        suite = Path(tempfile.mkdtemp(dir=RUNS, prefix=f"chameleon-chain-w{world}-")).resolve()
-        save(suite / "suite.json", dict(commit=args.expect_sha, world_size=world, cases=cases))
+        suffix = "" if args.model == "14b" else args.model + "-"
+        suite = Path(tempfile.mkdtemp(dir=RUNS, prefix=f"chameleon-chain-w{world}-{suffix}")).resolve()
+        save(suite / "suite.json", dict(commit=args.expect_sha, world_size=world, cases=cases, model=args.model))
     print("SUITE", suite, flush=True)
     pending = [name for name in cases if not complete(suite, name, args.expect_sha)]
     if not pending:
@@ -204,7 +214,7 @@ def main():
         run = cfg.copy()
         write_sequence(root, name, run)
         probe_minutes = 2 if name == "smoke" and len(args.jobids) > 1 else 0
-        estimate = args.estimate_minutes or (estimated_minutes(name, world) + probe_minutes)
+        estimate = args.estimate_minutes or (estimated_minutes(name, world, args.model) + probe_minutes)
         print(f"{name} needs {world//8} nodes for {estimate} + {args.margin_minutes} min", flush=True)
         placement = select_nodes(root, args.jobids, world // 8, (estimate + args.margin_minutes)*60,
                                  history.get("baseline", {}).get("nodes", []), args.split_smoke,
@@ -218,6 +228,7 @@ def main():
             launch(root, run, placement)
             report = read(root / "chain_summary.json")
             if (report["status"] != "ok" or report["sequence_id"] != name or report["world_size"] != world
+                    or (name.startswith("S") and report["model"] != args.model)
                     or len(report["faults"]) != len(run["events"])
                     or report["sequence_sha256"] != run["sequence_sha256"]
                     or not (root / "provenance.json").is_file()):

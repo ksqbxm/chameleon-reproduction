@@ -1,8 +1,11 @@
-"""Frozen v2 draws are mapped only against the last committed training layout."""
+"""Resolve v2 draws or the fixed, single-event burst experiment."""
 import hashlib
 import json
 from pathlib import Path
 
+from .eval_config import MODELS
+
+BURST_SHA256 = "bf979c56c70a57901f44a4284173369f3a4de90086f9146075d28984e05bfa39"
 
 # SOFT 5358fc663b423f0dee5a85ab2128abdc1b8bc2c0, experiments/e2e_eval/faults/v2
 MANIFEST_SHA256 = "5dd13dc5708ba05c4221e51b0a39cfe5e45f7c41fea0d6a9dfcf70da9bf2d13f"
@@ -13,9 +16,23 @@ GROUPS = {
 }
 
 
-def scale_config(spec, world_size):
+def burst_contract(destination=None):
+    raw = (Path(__file__).resolve().parents[2] / "contracts/burst_v2.json").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != BURST_SHA256:
+        raise ValueError("wrong shared burst contract digest")
+    if destination is not None:
+        destination.write_bytes(raw)
+    return json.loads(raw)
+
+
+def scale_config(spec, world_size, *, model="14b"):
     cfg = dict(spec, world_size=world_size)
     cfg.update(cfg.pop("scales")[str(world_size)])
+    if model != "14b":
+        if world_size not in GROUPS or model not in MODELS:
+            raise ValueError("the scaled smoke stays on the original 14B preset")
+        layers, hidden, ffn, heads = MODELS[model]
+        cfg.update(model=model, num_layers=layers, hidden_size=hidden, ffn=ffn, num_heads=heads)
     if cfg["pp"] * cfg["dp"] != world_size or cfg["gbs"] != 128 * cfg["dp"]:
         raise ValueError("inconsistent TP1 scale")
     return cfg
@@ -43,7 +60,12 @@ def resolve_event(event, active, alive, world_size):
     active, alive = set(active), set(alive)
     if not active <= alive <= set(range(world_size)) or (event["kind"] == "node_failure" and world_size % 8):
         raise ValueError("invalid physical membership")
-    targets = map_fault(active, event["kind"], event["u"])
+    if "u" in event:
+        targets = map_fault(active, event["kind"], event["u"])
+    else:
+        targets = event["target_ranks"]
+        if not targets or 0 in targets or len(set(targets)) != len(targets) or not set(targets) <= active:
+            raise ValueError("fixed burst victims must all be active non-control ranks")
     failed = alive.intersection(targets)
     lost = world_size - len(alive) + len(failed)
     return dict(event, target_ranks=targets, failed_ranks=sorted(failed),
@@ -54,7 +76,20 @@ def resolve_event(event, active, alive, world_size):
 
 
 def load_stream(cfg, name, destination=None):
-    """Read the exact SOFT v2 bytes, including for the 16-card smoke."""
+    """Archive the exact file used to choose each event."""
+    if name.startswith("S"):
+        contract = burst_contract(destination)
+        scale = contract["scales"][str(cfg["world_size"])]
+        if name not in scale["cases"] or cfg["model"] not in contract["models"]:
+            raise ValueError("unsupported burst case or model at this scale")
+        if any(cfg[k] != scale[k] for k in ("gbs", "mtti_s", "lr_decay_iters")):
+            raise ValueError("burst workload differs from the frozen scale")
+        if "num_layers" in cfg and (
+                tuple(cfg[k] for k in ("num_layers", "hidden_size", "ffn", "num_heads")) != MODELS[cfg["model"]]
+                or (cfg["seed"], cfg["micro_batch_size"], cfg["sequence_length"], cfg["vocab_size"]) !=
+                (contract["seed"], contract["mbs"], contract["seq_length"], contract["padded_vocab_size"])):
+            raise ValueError("burst model or inputs differ from the frozen workload")
+        return dict(sequence_id=name, world_size=cfg["world_size"], events=contract["cases"][name])
     root = Path(__file__).resolve().parents[2] / "configs/faults/v2"
     manifest = (root / "SHA256SUMS").read_bytes()
     if hashlib.sha256(manifest).hexdigest() != MANIFEST_SHA256:

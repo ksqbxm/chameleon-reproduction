@@ -6,6 +6,7 @@ from pathlib import Path
 from .eval_config import MODELS
 
 BURST_SHA256 = "bf979c56c70a57901f44a4284173369f3a4de90086f9146075d28984e05bfa39"
+BURST_V3_SHA256 = "950458fe107e4dd042fd9561421a8767c1956a66698a703bcddc53f41d5061e4"
 
 # SOFT 5358fc663b423f0dee5a85ab2128abdc1b8bc2c0, experiments/e2e_eval/faults/v2
 MANIFEST_SHA256 = "5dd13dc5708ba05c4221e51b0a39cfe5e45f7c41fea0d6a9dfcf70da9bf2d13f"
@@ -16,9 +17,12 @@ GROUPS = {
 }
 
 
-def burst_contract(destination=None):
-    raw = (Path(__file__).resolve().parents[2] / "contracts/burst_v2.json").read_bytes()
-    if hashlib.sha256(raw).hexdigest() != BURST_SHA256:
+def burst_contract(destination=None, *, digest=BURST_SHA256):
+    files = {BURST_SHA256: "burst_v2.json", BURST_V3_SHA256: "burst_v3.json"}
+    if digest not in files:
+        raise ValueError("unpinned burst contract")
+    raw = (Path(__file__).resolve().parents[2] / "contracts" / files[digest]).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError("wrong shared burst contract digest")
     if destination is not None:
         destination.write_bytes(raw)
@@ -78,7 +82,8 @@ def resolve_event(event, active, alive, world_size):
 def load_stream(cfg, name, destination=None):
     """Archive the exact file used to choose each event."""
     if name.startswith("S"):
-        contract = burst_contract(destination)
+        digest = cfg.get("sequence_sha256", BURST_SHA256)
+        contract = burst_contract(destination, digest=digest)
         scale = contract["scales"][str(cfg["world_size"])]
         if name not in scale["cases"] or cfg["model"] not in contract["models"]:
             raise ValueError("unsupported burst case or model at this scale")
@@ -89,7 +94,8 @@ def load_stream(cfg, name, destination=None):
                 or (cfg["seed"], cfg["micro_batch_size"], cfg["sequence_length"], cfg["vocab_size"]) !=
                 (contract["seed"], contract["mbs"], contract["seq_length"], contract["padded_vocab_size"])):
             raise ValueError("burst model or inputs differ from the frozen workload")
-        return dict(sequence_id=name, world_size=cfg["world_size"], events=contract["cases"][name])
+        cases = scale["cases"] if digest == BURST_V3_SHA256 else contract["cases"]
+        return dict(sequence_id=name, world_size=cfg["world_size"], events=cases[name])
     root = Path(__file__).resolve().parents[2] / "configs/faults/v2"
     manifest = (root / "SHA256SUMS").read_bytes()
     if hashlib.sha256(manifest).hexdigest() != MANIFEST_SHA256:

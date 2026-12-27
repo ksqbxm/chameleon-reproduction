@@ -7,7 +7,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from .chain_data import digest, sha, verify_batch
-from .chain_faults import BURST_SHA256, load_stream, resolve_event
+from .chain_faults import load_stream, resolve_event
 from .eval_io import read, save
 
 PHASES = ("detect_s", "abort_s", "decide_s", "world_rebuild_s", "group_build_s",
@@ -173,7 +173,7 @@ def _measure(root, report, table):
         path = root / "sequence.json"
         _check(sha(path) == report["sequence_sha256"], "wrong frozen sequence digest")
         if report.get("fault_stream_version") == 3:
-            _check(report["sequence_sha256"] == BURST_SHA256, "unpinned burst contract")
+            _check(table["sequence_id"].startswith("S"), "wrong burst case")
             sequence = load_stream(report, table["sequence_id"])
         else:
             sequence = read(path)

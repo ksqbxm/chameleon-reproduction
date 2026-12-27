@@ -18,7 +18,7 @@ sys.path.insert(0, str(REPO / "src"))
 from launch_chain import launch
 
 from chameleon.chain_data import sha, verify_cache
-from chameleon.chain_faults import GROUPS, burst_contract, load_stream, scale_config
+from chameleon.chain_faults import BURST_SHA256, BURST_V3_SHA256, GROUPS, burst_contract, load_stream, scale_config
 from chameleon.chain_slurm import select_nodes
 from chameleon.eval_io import read, save
 
@@ -92,7 +92,8 @@ def write_sequence(root, name, cfg):
     else:
         events = load_stream(cfg, name, destination=file)["events"]
     cfg.update(sequence_id=name, sequence_sha256=sha(file), events=events, train_iters=20+9*len(events))
-    if name == "A-11" and cfg["model"] == "32b":
+    if cfg["model"] == "32b" and cfg["world_size"] == 256 and (
+            name == "A-11" or cfg["sequence_sha256"] == BURST_V3_SHA256):
         # The 256-GPU controller checks ownership on every survivor before installation.
         # This took up to 496s on 14B and can exceed the 900s watchdog at 32B.
         cfg["runtime_timeout_s"] = 2400
@@ -141,6 +142,7 @@ def parse_args(argv=None):
     parser.add_argument("--world-size", type=int, choices=GROUPS, help="default 256, omit for smoke")
     parser.add_argument("--model", choices=("8b", "14b", "32b"), default="14b")
     parser.add_argument("--only", help="one stream at the selected world size")
+    parser.add_argument("--burst-v3", action="store_true", help="use the four-size single-event contract with --only S<n>")
     parser.add_argument("--expect-sha", required=True)
     jobs = parser.add_mutually_exclusive_group(required=True)
     jobs.add_argument("--jobid", help="one existing Slurm allocation")
@@ -165,10 +167,13 @@ def parse_args(argv=None):
     if action == "errorbars" and action not in groups:
         parser.error("errorbars applies only to 256 ranks")
     cases = groups.get(action, (action,))
+    if args.burst_v3 and (action != "primary" or not args.only or not args.only.startswith("S")):
+        parser.error("--burst-v3 requires a single primary burst case")
     if args.only is not None:
         eligible = groups.get(action, ()) if args.action else sum(groups.values(), ())
         if action == "primary" and args.only.startswith("S"):
-            eligible = burst_contract()["scales"][str(world)]["cases"]
+            digest = BURST_V3_SHA256 if args.burst_v3 else BURST_SHA256
+            eligible = burst_contract(digest=digest)["scales"][str(world)]["cases"]
         if args.only not in eligible:
             parser.error("--only must belong to the selected world size and group")
         cases = (args.only,)
@@ -186,6 +191,8 @@ def main():
     check_space()
     cfg = scale_config(read(REPO / "configs/chain_14b.json"), world, model=args.model)
     cfg["commit"] = args.expect_sha
+    if args.burst_v3:
+        cfg["sequence_sha256"] = BURST_V3_SHA256
     # Validate the whole group before opening any Slurm step, including check_idle.
     for name in cases:
         if name != "t0":
@@ -197,12 +204,13 @@ def main():
         previous = read(suite / "suite.json")
         if (previous["commit"] != args.expect_sha or previous["world_size"] != world
                 or previous.get("model", "14b") != args.model
-                or not set(cases) <= set(previous["cases"])):
-            raise ValueError("--resume requires the same commit, model, world size and original cases")
+                or previous.get("burst_v3", False) != args.burst_v3 or not set(cases) <= set(previous["cases"])):
+            raise ValueError("--resume requires the same commit, model, world size, burst contract and original cases")
     else:
         suffix = "" if args.model == "14b" else args.model + "-"
         suite = Path(tempfile.mkdtemp(dir=RUNS, prefix=f"chameleon-chain-w{world}-{suffix}")).resolve()
-        save(suite / "suite.json", dict(commit=args.expect_sha, world_size=world, cases=cases, model=args.model))
+        save(suite / "suite.json", dict(commit=args.expect_sha, world_size=world, cases=cases, model=args.model,
+                                       burst_v3=args.burst_v3))
     print("SUITE", suite, flush=True)
     pending = [name for name in cases if not complete(suite, name, args.expect_sha)]
     if not pending:

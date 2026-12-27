@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import chain_run
 
 from chameleon.chain_data import sha, verify_cache
-from chameleon.chain_faults import BURST_SHA256, resolve_event
+from chameleon.chain_faults import BURST_SHA256, BURST_V3_SHA256, resolve_event
 
 
 class BurstGrid(unittest.TestCase):
@@ -70,6 +70,58 @@ class BurstGrid(unittest.TestCase):
                                  2400 if world == 256 and model == "32b" else 900)
                 self.assertGreater(chain_run.estimated_minutes(name, world, model),
                                    chain_run.estimated_minutes(f"S{world // 8}", world, model))
+
+    def test_four_independent_bursts_per_scale(self):
+        scales = {64: (9, [1, 2, 4, 8]), 128: (17, [1, 4, 8, 16]), 256: (33, [1, 8, 16, 32])}
+        for world, (single, counts) in scales.items():
+            for model in ("8b", "14b", "32b"):
+                for n in counts:
+                    case = f"S{n}"
+                    with self.subTest(world=world, model=model, case=case), tempfile.TemporaryDirectory() as folder:
+                        args, size, cases = chain_run.parse_args(["primary", "--world-size", str(world), "--model",
+                                                                 model, "--burst-v3", "--only", case, *self.jobs])
+                        self.assertTrue(args.burst_v3)
+                        self.assertEqual((size, cases), (world, (case,)))
+                        cfg = chain_run.scale_config(self.spec, world, model=model)
+                        cfg["sequence_sha256"] = BURST_V3_SHA256
+                        chain_run.write_sequence(Path(folder), case, cfg)
+                        self.assertEqual(sha(Path(folder) / "sequence.json"), BURST_V3_SHA256)
+                        self.assertEqual(cfg["train_iters"], 29)
+                        self.assertEqual(cfg["events"], chain_run.load_stream(cfg, case)["events"])
+                        draw, = cfg["events"]
+                        self.assertEqual((draw["fault_index"], draw["offset"]), (1, .20239074186485384))
+                        self.assertEqual(draw["kind"], {1: "single_gpu", 2: "multi_gpu", 4: "multi_gpu",
+                                                        8: "node_failure"}.get(n, "multi_node_failure"))
+                        event = resolve_event(draw, range(world), range(world), world)
+                        targets = [single] if n == 1 else [8 + i % 8 + 32 * (i // 8) for i in range(n)]
+                        self.assertEqual(event["failed_ranks"], targets)
+                        self.assertEqual(event["cumulative_lost"], n)
+                        self.assertEqual(cfg.get("runtime_timeout_s", 900),
+                                         2400 if world == 256 and model == "32b" else 900)
+
+    def test_burst_v3_rejects_wrong_scale_unpinned_or_ambiguous_runs(self):
+        for args in ([], ["smoke"], ["--only", "A-11"], ["--world-size", "64", "--only", "S16"],
+                     ["--world-size", "128", "--only", "S2"], ["--world-size", "256", "--only", "S4"]):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                chain_run.parse_args([*args, "--burst-v3", *self.jobs])
+        cfg = chain_run.scale_config(self.spec, 64)
+        cfg["sequence_sha256"] = "c" * 64
+        with self.assertRaisesRegex(ValueError, "unpinned"):
+            chain_run.load_stream(cfg, "S8")
+
+    def test_v2_suite_cannot_be_resumed_as_v3(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            suite = root / "chameleon-chain-w64-old"
+            suite.mkdir()
+            chain_run.save(suite / "suite.json", dict(commit="a" * 40, world_size=64, cases=["S8"]))
+            argv = ["chain_run.py", "--world-size", "64", "--burst-v3", "--only", "S8", "--resume", str(suite),
+                    *self.jobs]
+            with patch.object(sys, "argv", argv), patch("socket.gethostname", return_value="zz-login02"), \
+                    patch.dict("os.environ", TMUX="test"), patch.multiple(chain_run, RUNS=root, check_checkout=lambda _: None,
+                                                                        check_space=lambda: None), \
+                    self.assertRaisesRegex(ValueError, "same commit, model"):
+                chain_run.main()
 
     def test_default_and_disallowed_cases(self):
         args, _, cases = chain_run.parse_args(self.jobs)

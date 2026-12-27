@@ -1,18 +1,18 @@
 """CPU-only planner check. The fixture is never a production profile."""
 
 import argparse
-from dataclasses import asdict
 import hashlib
 import json
-from pathlib import Path
 import sys
+from dataclasses import asdict
+from pathlib import Path
 from unittest.mock import patch
 
 import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from chameleon.chain_faults import GROUPS, load_stream, resolve_event, scale_config
+from chameleon.chain_faults import BURST_V3_SHA256, GROUPS, burst_contract, load_stream, resolve_event, scale_config
 from chameleon.chain_run import center_for, physical, topology as make_topology
 from chameleon.contracts import ClusterState, FailureEvent, WorkerIdentity, stable_hash
 from chameleon.decision_center import RecoveryState
@@ -118,7 +118,10 @@ def main():
     source.add_argument("--burst", type=Path, help="same-model SOFT calibration JSON for burst checks")
     source.add_argument("--control-calibration", type=Path, help="SOFT 8B or 32B timing fixture for A-11")
     parser.add_argument("--world-size", type=int, choices=GROUPS)
+    parser.add_argument("--burst-v3", action="store_true", help="check four independent bursts per scale")
     args = parser.parse_args()
+    if args.burst_v3 and not args.burst:
+        parser.error("--burst-v3 requires --burst with a same-model timing fixture")
     if not __debug__ or bool(args.world_size) != bool(args.control_calibration):
         parser.error("enable assertions and specify --world-size with --control-calibration only")
     data = (args.burst or args.control_calibration or args.cal14).read_bytes()
@@ -146,6 +149,14 @@ def main():
             patch("chameleon.restorer.calibration_times_s", new=lambda _: (curve, 0.)):
         for world in ([args.world_size] if args.world_size else GROUPS):
             cfg = scale_config(spec, world, model=model)
+            if args.burst_v3:
+                cfg["sequence_sha256"] = BURST_V3_SHA256
+                for name in burst_contract(digest=BURST_V3_SHA256)["scales"][str(world)]["cases"]:
+                    events = load_stream(cfg, name)["events"]
+                    assert len(events) == 1 and len(events[0]["target_ranks"]) == int(name[1:])
+                    replay(f"w{world}-{name}", events, cfg, cal)
+                    count += 1
+                continue
             if args.burst:
                 name = f"S{world//8}"
                 events = load_stream(cfg, name)["events"]
@@ -162,7 +173,7 @@ def main():
                     assert sum(e["kind"] == "node_failure" for e in events) == nodes
                     replay(name, events, cfg, cal)
                     count += len(events)
-    assert count == (args.world_size//8 if args.world_size else 3 if args.burst else 152)
+    assert count == (args.world_size//8 if args.world_size else 12 if args.burst_v3 else 3 if args.burst else 152)
     print("CPU chain planning OK:", count, "events (estimated GiB, not measured peaks)")
 
 

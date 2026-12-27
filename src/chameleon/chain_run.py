@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 from .chain_data import verify_arrays, verify_batch
-from .chain_faults import BURST_SHA256, load_stream, resolve_event
+from .chain_faults import load_stream, resolve_event
 from .contracts import ClusterState, FailureEvent, WorkerIdentity, stable_hash
 from .decision_center import DecisionCenter
 from .eval_config import layout_costs, partition
@@ -389,7 +389,7 @@ def main():
     table = {k: cfg[k] for k in ("model","sequence_id","sequence_sha256","gbs","budget_gib","mtti_s","lr_decay_iters")}
     if cfg["sequence_id"].startswith("S"):
         expected = load_stream(cfg, cfg["sequence_id"])["events"]
-        if cfg["sequence_sha256"] != BURST_SHA256 or cfg["events"] != expected:
+        if cfg["events"] != expected:
             raise ValueError("fixed training events differ from the pinned burst contract")
         table["fault_stream_version"] = 3
     table.update(initial_layout=layout(initial), planned_faults=len(cfg["events"]), events=[],

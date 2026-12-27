@@ -113,14 +113,19 @@ def replay(name, events, spec, cal):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cal14", type=Path, help="original 14B v2 fixture")
-    parser.add_argument("--burst", type=Path, help="same-model SOFT calibration JSON for burst checks")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--cal14", type=Path, help="original 14B v2 fixture")
+    source.add_argument("--burst", type=Path, help="same-model SOFT calibration JSON for burst checks")
+    source.add_argument("--control-calibration", type=Path, help="SOFT 8B or 32B timing fixture for A-11")
+    parser.add_argument("--world-size", type=int, choices=GROUPS)
     args = parser.parse_args()
-    if not __debug__ or bool(args.cal14) == bool(args.burst):
-        parser.error("enable assertions and give exactly one of --cal14 or --burst")
-    data = (args.burst or args.cal14).read_bytes()
+    if not __debug__ or bool(args.world_size) != bool(args.control_calibration):
+        parser.error("enable assertions and specify --world-size with --control-calibration only")
+    data = (args.burst or args.control_calibration or args.cal14).read_bytes()
     cal = json.loads(data)
-    model = cal["model_name"] if args.burst else "14b"
+    model = "14b" if args.cal14 else cal["model_name"]
+    if args.control_calibration and model not in ("8b", "32b"):
+        parser.error("A-11 model controls require an 8B or 32B timing fixture")
     expected = {
         "8b": "cebff1e61e2f6966166155300c596f9e8899521dd9a4a97feea71c17c1003dd3",
         "14b": "fa29c191626153005666db2869ba6398cdc89363d2abff0bcfe8cd18c7571285",
@@ -139,7 +144,7 @@ def main():
     with patch("chameleon.estimators.validate_snapshot", new=lambda *_: None), \
             patch("chameleon.restorer.validate_snapshot", new=lambda *_: None), \
             patch("chameleon.restorer.calibration_times_s", new=lambda _: (curve, 0.)):
-        for world in GROUPS:
+        for world in ([args.world_size] if args.world_size else GROUPS):
             cfg = scale_config(spec, world, model=model)
             if args.burst:
                 name = f"S{world//8}"
@@ -148,7 +153,8 @@ def main():
                 replay(name, events, cfg, cal)
                 count += 1
                 continue
-            for group in GROUPS[world].values():
+            groups = [GROUPS[world]["primary"][:1]] if args.control_calibration else GROUPS[world].values()
+            for group in groups:
                 for name in group:
                     singles, nodes = (world//16, max(1, world//128)) if name.startswith("B-") else (world//8, 0)
                     events = load_stream(cfg, name)["events"]
@@ -156,7 +162,7 @@ def main():
                     assert sum(e["kind"] == "node_failure" for e in events) == nodes
                     replay(name, events, cfg, cal)
                     count += len(events)
-    assert count == (3 if args.burst else 152)
+    assert count == (args.world_size//8 if args.world_size else 3 if args.burst else 152)
     print("CPU chain planning OK:", count, "events (estimated GiB, not measured peaks)")
 
 

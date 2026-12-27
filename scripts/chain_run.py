@@ -28,6 +28,10 @@ def estimated_minutes(name, world, model="14b"):
         return {"8b": 45, "14b": 60, "32b": 90}[model]
     if name in ("smoke", "t0"):
         return 45 if name == "smoke" else 20
+    if model != "14b":
+        # Include the on-allocation TP1 profile and all 8/16/32 recoveries.
+        return {"8b": {64: 70, 128: 150, 256: 460},
+                "32b": {64: 135, 128: 390, 256: 1250}}[model][world]
     a, b = {64: (65, 55), 128: (90, 65), 256: (140, 100)}[world]
     return a if name.startswith("A-") else b
 
@@ -88,6 +92,10 @@ def write_sequence(root, name, cfg):
     else:
         events = load_stream(cfg, name, destination=file)["events"]
     cfg.update(sequence_id=name, sequence_sha256=sha(file), events=events, train_iters=20+9*len(events))
+    if name == "A-11" and cfg["model"] == "32b":
+        # The 256-GPU controller checks ownership on every survivor before installation.
+        # This took up to 496s on 14B and can exceed the 900s watchdog at 32B.
+        cfg["runtime_timeout_s"] = 2400
 
 
 def archive_run(root):
@@ -165,7 +173,8 @@ def parse_args(argv=None):
             parser.error("--only must belong to the selected world size and group")
         cases = (args.only,)
     if args.model != "14b" and not cases[0].startswith("S"):
-        parser.error("8b and 32b require --only S8, S16 or S32 for the selected world size")
+        if world == 16 or cases != groups["primary"][:1]:
+            parser.error("8b and 32b require --only A-11[-w64|-w128] or the selected scale's S case")
     return args, world, cases
 
 
@@ -228,7 +237,7 @@ def main():
             launch(root, run, placement)
             report = read(root / "chain_summary.json")
             if (report["status"] != "ok" or report["sequence_id"] != name or report["world_size"] != world
-                    or (name.startswith("S") and report["model"] != args.model)
+                    or ((name.startswith("S") or args.model != "14b") and report.get("model") != args.model)
                     or len(report["faults"]) != len(run["events"])
                     or report["sequence_sha256"] != run["sequence_sha256"]
                     or not (root / "provenance.json").is_file()):

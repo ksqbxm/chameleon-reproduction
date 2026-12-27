@@ -179,8 +179,9 @@ def _commit_timing(clock, timing, parts, io, step_start):
 
 
 def runtime(topo, directory, cfg, launcher=None, profile=False):
+    timeout = 900 if profile else cfg.get("runtime_timeout_s", 900)
     return DistributedRuntime(topo, artifact_dir=str(directory), device="cuda" if launcher else "cpu",
-                              dtype="bfloat16", timeout_s=900 if launcher else 120, launcher=launcher,
+                              dtype="bfloat16", timeout_s=timeout if launcher else 120, launcher=launcher,
                               lr=cfg["lr"], weight_decay=cfg["weight_decay"],
                               behavior="calibrate" if profile else "normal")
 

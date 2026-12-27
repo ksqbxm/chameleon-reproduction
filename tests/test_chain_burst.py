@@ -1,4 +1,4 @@
-"""Exercise each fixed simultaneous whole-node loss at all three model sizes."""
+"""Check simultaneous losses and model controls against the same scale contracts."""
 
 import contextlib
 import io
@@ -47,10 +47,35 @@ class BurstGrid(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     resolve_event(draw, set(range(world)) - {8}, range(world), world)
 
+    def test_a11_model_controls_use_complete_single_gpu_streams(self):
+        for world, name in ((64, "A-11-w64"), (128, "A-11-w128"), (256, "A-11")):
+            base = chain_run.scale_config(self.spec, world)
+            reference = chain_run.load_stream(base, name)["events"]
+            for model in ("8b", "32b"):
+                args, size, cases = chain_run.parse_args(["primary", "--world-size", str(world),
+                                                         "--only", name, "--model", model, *self.jobs])
+                self.assertEqual((args.model, size, cases), (model, world, (name,)))
+                cfg = chain_run.scale_config(self.spec, size, model=args.model)
+                for key in base.keys() - {"model", "num_layers", "hidden_size", "ffn", "num_heads"}:
+                    self.assertEqual(cfg[key], base[key])
+                with tempfile.TemporaryDirectory() as folder:
+                    chain_run.write_sequence(Path(folder), name, cfg)
+                    self.assertEqual(sha(Path(folder) / "sequence.json"), cfg["sequence_sha256"])
+                self.assertEqual(cfg["events"], reference)
+                self.assertEqual(len(reference), world // 8)
+                self.assertTrue(all(e["kind"] == "single_gpu" for e in reference))
+                self.assertEqual(cfg["train_iters"], 20 + 9 * (world // 8))
+                self.assertEqual(cfg["gbs"], world * 4)
+                self.assertEqual(cfg.get("runtime_timeout_s", 900),
+                                 2400 if world == 256 and model == "32b" else 900)
+                self.assertGreater(chain_run.estimated_minutes(name, world, model),
+                                   chain_run.estimated_minutes(f"S{world // 8}", world, model))
+
     def test_default_and_disallowed_cases(self):
         args, _, cases = chain_run.parse_args(self.jobs)
         self.assertEqual((args.model, cases), ("14b", ("A-11", "B-11")))
-        for action in (["smoke"], ["primary"], ["--only", "S8"], ["errorbars"],
+        for action in (["smoke"], ["primary"], ["--only", "S8"], ["errorbars"], ["--only", "B-11"],
+                       ["--world-size", "64", "--only", "A-11-w128"], ["--only", "A-22"],
                        ["--world-size", "64", "--only", "S16"]):
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 chain_run.parse_args([*action, "--model", "32b", *self.jobs])

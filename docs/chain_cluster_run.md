@@ -126,11 +126,11 @@ sha256sum -c *.tar.gz.sha256
 
 每次选择一个模型和一个 `--only` 用例，沿用上文的提交、作业和归档校验。每个用例从头训练。启动器从 `contracts/burst_v5.json` 读取对应模型的缓存目录，核验 `SHA256SUMS`、模型名、词表和样本元数据，将本次缓存摘要写入配置。
 
-| 模型 | 卡数 | GBS | 可选用例 |
-|---|---:|---:|---|
-| `g6b7` | 64 | 256 | S1、S2、S4、S8 |
-| `g13b` | 128 | 512 | S1、S4、S8、S16 |
-| `g30b` | 256 | 1024 | S1、S8、S16、S32 |
+| 模型 | 卡数 | GBS | 初始布局 | 每副本微批数 | 可选用例 |
+|---|---:|---:|---|---:|---|
+| `g6b7` | 64 | 256 | TP1 × PP8 × DP8 | 32 | S1、S2、S4、S8 |
+| `g13b` | 128 | 512 | TP1 × PP16 × DP8 | 64 | S1、S4、S8、S16 |
+| `g30b` | 256 | 1024 | TP1 × PP32 × DP8 | 128 | S1、S8、S16、S32 |
 
 ```bash
 python3 -B scripts/chain_run.py primary --world-size 64 --model g6b7 --burst-v5 --only S2 --initial-pp 8 --jobid J1 --expect-sha FULL_SHA
@@ -139,5 +139,7 @@ python3 -B scripts/chain_run.py primary --world-size 64 --model g6b7 --burst-v5 
 三个模型均使用 MHA、全维度 LayerNorm（含偏置）、4 倍宽度的 GELU 前馈层和可学习绝对位置嵌入。词表为 51200，输入与输出权重独立，线性层无偏置。使用全层重计算和 0.1 的 dropout。
 
 固定 TP1。`--initial-pp` 在 64、128、256 卡上分别默认为 8、16、32，须整除卡数且不超过层数。初始布局仍须通过原有显存预算检查。每副本微批数为初始 PP 的 4 倍。续跑时需保持初始 PP 一致。
+
+共同起点实验中，SOFT、ResiHP 和 NCCLX 使用 TP8 × DP2。Chameleon 保留上表的独立起点，同一规模四档故障使用相同配置，故障后按原生策略决策。`provenance.json` 与 `chain_summary.json` 均记录 `initial_tp`、`initial_pp`、`initial_dp`、`initial_microbatches_per_replica` 及 `initial_layout`。显式改变初始 PP 的对照组应单独汇总。
 
 健康训练提交 6 步。第 4–6 步提交间隔的中位数用于计算 `Q0` 和故障注入偏移。第 7 步同时注入指定物理卡故障，恢复后重放该步样本。第 8–9 步计为余波。稳态从第 10 步开始，取首个 CV 不超过 3% 的 3–6 步窗口，最晚在第 15 步结束。若仍超限，报告标记 `high_cv`。

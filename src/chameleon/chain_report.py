@@ -176,12 +176,15 @@ def _measure(root, report, table):
         contract = burst_contract(digest=BURST_V5_SHA256)
         initial_steps = contract["initial_steps"]
         pp = table["initial_pp"]
+        dp = len(initial["replicas"])
         _check(table["initial_steps"] == initial_steps
+               and pp * dp == world == contract["model_specs"][report["model"]]["world_size"]
                and layers == contract["model_specs"][report["model"]]["layers"]
                and all(len(r["stages"]) == pp and r["num_microbatches"] == 4*pp
                        and all(s["tp_size"] == 1 for s in r["stages"])
                        for r in initial["replicas"]), "wrong v5 initial layout or step count")
-        report.update(initial_steps=initial_steps, initial_pp=pp)
+        report.update(initial_steps=initial_steps, initial_tp=1, initial_pp=pp, initial_dp=dp,
+                      initial_microbatches_per_replica=gbs // dp)
     if not soft_smoke and report["sequence_sha256"]:
         path = root / "sequence.json"
         _check(sha(path) == report["sequence_sha256"], "wrong frozen sequence digest")

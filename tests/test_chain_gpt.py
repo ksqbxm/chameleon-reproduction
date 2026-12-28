@@ -39,6 +39,7 @@ def test_gpt_burst_grid(tmp_path, model, n):
                                              "--burst-v5", "--only", case, *JOBS])
     assert (size, cases, args.initial_pp) == (world, (case,), pp)
     cfg = scale_config(SPEC, world, model=model, initial_pp=args.initial_pp)
+    assert cfg == scale_config(SPEC, world, model=model)
     chain_run.write_sequence(tmp_path, case, cfg)
     assert cfg["sequence_sha256"] == sha(tmp_path / "sequence.json") == BURST_V5_SHA256
     assert cfg["events"] == burst_contract(digest=BURST_V3_SHA256)["scales"][str(world)]["cases"][case]
@@ -161,9 +162,9 @@ def test_gpt_export_verified_and_pinned(tmp_path):
         verify_cache(cfg)
 
 
-@pytest.mark.parametrize("steady", [[3, 3, 3], [5, 3, 3, 3, 3, 3]])
-def test_gpt_commit_window_and_replay(tmp_path, monkeypatch, steady):
-    cfg = scale_config(SPEC, 64, model="g6b7")
+@pytest.mark.parametrize("pp,steady", [(8, [3, 3, 3]), (16, [5, 3, 3, 3, 3, 3])])
+def test_gpt_commit_window_and_replay(tmp_path, monkeypatch, pp, steady):
+    cfg = scale_config(SPEC, 64, model="g6b7", initial_pp=pp)
     chain_run.write_sequence(tmp_path, "S2", cfg)
     initial = controller.topology(cfg)
     table = {k: cfg[k] for k in ("model", "sequence_id", "sequence_sha256", "initial_steps", "gbs",
@@ -216,6 +217,8 @@ def test_gpt_commit_window_and_replay(tmp_path, monkeypatch, steady):
         controller.measure(rt, cfg, table, None, None, stream, hashes)
     report = reduce_run(tmp_path, table)
     assert report["status"] == "ok", report.get("failure_reason")
+    assert (report["initial_tp"], report["initial_pp"], report["initial_dp"],
+            report["initial_microbatches_per_replica"]) == (1, pp, 64 // pp, 4 * pp)
     assert report["Q0"] == gbs / 2 and report["t0"]["windows"]["from_4"]["n"] == 3
     assert report["t0"]["steps_2_6_s"] == durations[1:6]
     assert len(report["steps"]) == 9 + len(steady)
@@ -226,3 +229,6 @@ def test_gpt_commit_window_and_replay(tmp_path, monkeypatch, steady):
     assert fault["high_cv"] == (len(steady) == 6)
     table["initial_steps"] = 20
     assert reduce_run(tmp_path, table)["status"] == "failed"
+    table["initial_steps"] = 6
+    table["initial_layout"]["replicas"].pop()
+    assert "wrong v5 initial layout" in reduce_run(tmp_path, table)["failure_reason"]

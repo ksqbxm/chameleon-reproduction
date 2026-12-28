@@ -401,6 +401,9 @@ def main():
                  padded_vocab_size=cfg["vocab_size"], sample_cycle=cfg["sample_cycle"])
     provenance = {k: cfg[k] for k in ("commit", "nodes", "jobid", "image", "sequence_sha256", "cache_sha256")}
     provenance.update(config_sha256=stable_hash(cfg), initial_layout=table["initial_layout"])
+    if table.get("fault_stream_version") == 5:
+        provenance.update(initial_tp=cfg["tp"], initial_pp=cfg["pp"], initial_dp=cfg["dp"],
+                          initial_microbatches_per_replica=cfg["gbs"] // cfg["dp"])
     cache = PlanCache()
     launcher = ClusterLauncher(len(cfg["nodes"]), artifact_dir=root / "control", timeout_s=900)
     failure = None

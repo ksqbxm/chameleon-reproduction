@@ -9,6 +9,8 @@ BURST_SHA256 = "bf979c56c70a57901f44a4284173369f3a4de90086f9146075d28984e05bfa39
 BURST_V3_SHA256 = "950458fe107e4dd042fd9561421a8767c1956a66698a703bcddc53f41d5061e4"
 BURST_V5_SHA256 = "452b107c9bf618cc8b0589e9a55e56e9694cfde0ade622119433df0f85585bd7"
 GPT_MODELS = ("g6b7", "g13b", "g30b")
+# Independent TP1 starts for all four fault sizes at each scale.
+GPT_INITIAL_PP = {64: 8, 128: 16, 256: 32}
 
 # SOFT 5358fc663b423f0dee5a85ab2128abdc1b8bc2c0, experiments/e2e_eval/faults/v2
 MANIFEST_SHA256 = "5dd13dc5708ba05c4221e51b0a39cfe5e45f7c41fea0d6a9dfcf70da9bf2d13f"
@@ -36,8 +38,8 @@ def gpt_config(contract, model, world_size, pp):
     if m["world_size"] != world_size:
         raise ValueError(f"{model} requires world size {m['world_size']}")
     if pp is None:
-        pp = world_size // 8
-    if not 1 <= pp <= m["layers"] or world_size % pp:
+        pp = GPT_INITIAL_PP[world_size]
+    if type(pp) is not int or not 1 <= pp <= m["layers"] or world_size % pp:
         raise ValueError("initial PP must divide the world size and fit the decoder layers")
     return dict(model=model, num_layers=m["layers"], hidden_size=m["hidden"], ffn=m["ffn"],
                 num_heads=m["heads"], groups=m["groups"], kv=m["kv"], vocab_size=m["padded_vocab_size"],

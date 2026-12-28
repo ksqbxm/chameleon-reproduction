@@ -24,7 +24,7 @@ def next_sample_ids(state: ClusterState) -> tuple[int, ...]:
 
 def make_batch(sample_ids: Iterable[int], config: ModelConfig, *,
                device: str = "cpu") -> SampleBatch:
-    if getattr(config, "family", None) == "qwen3":
+    if getattr(config, "family", None) in ("qwen3", "mistral"):
         from .eval_data import cache_batch
         if getattr(config, "sample_cycle", 0):
             sample_ids = tuple(i % config.sample_cycle for i in sample_ids)

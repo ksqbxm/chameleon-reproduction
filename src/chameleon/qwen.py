@@ -1,4 +1,4 @@
-"""Qwen3 stage construction, with independent query width and deterministic module seeds."""
+"""Qwen3 and Mistral stages with independent query width and deterministic module seeds."""
 import hashlib
 import math
 from dataclasses import dataclass, field
@@ -35,6 +35,15 @@ class QwenConfig:
     family: str = field(default="qwen3", init=False)
     chain: bool = False
     sample_cycle: int = 0
+    rope_theta = 1000000.
+    qk_layernorm = True
+
+
+@dataclass(frozen=True)
+class MistralConfig(QwenConfig):
+    family: str = field(default="mistral", init=False)
+    rope_theta: float = 1000000.
+    qk_layernorm: bool = False
 
 
 class Attention(nn.Module):
@@ -45,12 +54,12 @@ class Attention(nn.Module):
         self.k = nn.Linear(c.hidden_size, c.groups*c.kv, bias=False)
         self.v = nn.Linear(c.hidden_size, c.groups*c.kv, bias=False)
         self.o = nn.Linear(c.num_heads*c.kv, c.hidden_size, bias=False)
-        self.q_norm = nn.RMSNorm(c.kv, eps=c.eps)
-        self.k_norm = nn.RMSNorm(c.kv, eps=c.eps)
+        self.q_norm = nn.RMSNorm(c.kv, eps=c.eps) if c.qk_layernorm else nn.Identity()
+        self.k_norm = nn.RMSNorm(c.kv, eps=c.eps) if c.qk_layernorm else nn.Identity()
 
     def rotate(self, x):
         c = self.c
-        freq = 1000000. ** (-torch.arange(0, c.kv, 2, device=x.device, dtype=torch.float32)/c.kv)
+        freq = c.rope_theta ** (-torch.arange(0, c.kv, 2, device=x.device, dtype=torch.float32)/c.kv)
         ang = torch.outer(torch.arange(x.size(2), device=x.device), freq).repeat(1, 2)
         a, b = x.chunk(2, dim=-1)
         return (x.float()*ang.cos() + torch.cat((-b, a), -1).float()*ang.sin()).to(x.dtype)

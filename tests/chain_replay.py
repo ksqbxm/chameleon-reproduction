@@ -60,14 +60,15 @@ def fixture(config, rows, cal):
 
 
 def replay(name, events, spec, cal):
-    topology = make_topology(dict(spec, train_iters=20+9*len(events)))
+    initial_steps = spec.get("initial_steps", 20)
+    topology = make_topology(dict(spec, train_iters=initial_steps+9*len(events)))
     config = topology.config
     rows = layout_costs(config)
     profile, tensor_map = fixture(config, rows, cal)
     required = tuple(t for ts in tensor_map.values() for t in ts)
     stages = topology.layouts[0]
     layers = [sum(m.startswith("blocks.") for m in stage) for stage in stages]
-    assert min(layers) >= 1 and sum(layers) == spec["num_layers"] and len(layers) == 32
+    assert min(layers) >= 1 and sum(layers) == spec["num_layers"] and len(layers) == spec["pp"]
     if spec["model"] == "14b":
         assert layers == [1]*27 + [3]*4 + [1]
     print(name, spec["model"], "PP layers", layers, flush=True)
@@ -85,7 +86,7 @@ def replay(name, events, spec, cal):
         alive.difference_update(event["target_ranks"])
         assert 0 in alive and world - len(alive) == event["cumulative_lost"]
         center = center_for(topology, profile, cache, spec, len(failed))
-        step = 20 + 6*index
+        step = initial_steps + 6*index
         inventories = tuple(WorkerInventory(w, step, tuple(t for m in stage for t in tensor_map[m]))
                             for pipeline, layout in zip(owners, topology.layouts)
                             for w, stage in zip(pipeline, layout) if w and w.worker_id not in failed)

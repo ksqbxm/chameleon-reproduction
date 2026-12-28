@@ -1,7 +1,9 @@
-"""Read-only 14B inputs. Safe to import on the login node without torch/numpy."""
+"""Read-only shared inputs. Safe to import on the login node without torch/numpy."""
 import hashlib
 import json
 from pathlib import Path
+
+from .chain_faults import BURST_V4_SHA256
 
 
 def sha(path):
@@ -29,10 +31,14 @@ def verify_cache(cfg):
     if errors:
         raise ValueError("\n".join(errors))
     manifest = root / "SHA256SUMS"
-    if sha(manifest) != cfg["sums_sha256"]:
+    v4 = cfg.get("sequence_sha256") == BURST_V4_SHA256
+    sums_sha256 = sha(manifest)
+    if (not v4 or "sums_sha256" in cfg) and sums_sha256 != cfg["sums_sha256"]:
         raise ValueError(f"unexpected checksum manifest: {manifest}")
-    sums = {name: value for value, name in (line.split() for line in manifest.read_text().splitlines())}
-    if set(sums) != names or sums["cache.json"] != cfg["cache_sha256"]:
+    lines = manifest.read_text().splitlines()
+    sums = {name: value for value, name in (line.split() for line in lines)}
+    if (len(lines) != len(names) or set(sums) != names
+            or (not v4 or "cache_sha256" in cfg) and sums["cache.json"] != cfg["cache_sha256"]):
         raise ValueError("incorrect shared cache manifest or cache.json identity")
     for name in sorted(names):
         if sha(root / name) != sums[name]:
@@ -40,15 +46,15 @@ def verify_cache(cfg):
     if errors:
         raise ValueError("\n".join(errors))
     meta = json.loads((root / "cache.json").read_bytes())
-    # The cache was exported once with the 14B tokenizer contract for every size.
-    expected = dict(model_name="14b", seed=cfg["seed"], gbs=128,
+    source = cfg["model"] if v4 else "14b"
+    expected = dict(model_name=source, seed=cfg["seed"], gbs=128,
                     padded_vocab_size=cfg["vocab_size"], split="98,1,1")
     if (any(meta["reference_contract"].get(k) != v for k, v in expected.items())
             or meta["count"] != cfg["sample_cycle"] or meta["seq"] != cfg["sequence_length"]
             or len(meta["batch_sha256"]) * 128 != meta["count"]
             or meta["files"] != {k: sums[k + ".npy"] for k in columns}):
-        raise ValueError("incompatible 14B sample contract")
-    return dict(cache_sha256=cfg["cache_sha256"], sums_sha256=cfg["sums_sha256"],
+        raise ValueError(f"incompatible {source} sample contract")
+    return dict(cache_sha256=sums["cache.json"], sums_sha256=sums_sha256,
                 count=meta["count"], batch_sha256=meta["batch_sha256"])
 
 
@@ -65,6 +71,9 @@ def verify_arrays(cfg):
             raise ValueError(f"invalid shared sample array {name}")
         if name == "sample_ids" and not np.array_equal(a, np.arange(n)):
             raise ValueError("invalid sample ID order")
+        if cfg.get("sequence_sha256") == BURST_V4_SHA256 and name in ("tokens", "labels"):
+            if a.min() < 0 or a.max() >= cfg["vocab_size"]:
+                raise ValueError(f"{name} outside the model vocabulary")
 
 
 def verify_batch(batch, step, gbs, hashes):

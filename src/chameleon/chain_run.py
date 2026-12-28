@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 from .chain_data import verify_arrays, verify_batch
-from .chain_faults import load_stream, resolve_event
+from .chain_faults import BURST_V4_SHA256, load_stream, resolve_event
 from .contracts import ClusterState, FailureEvent, WorkerIdentity, stable_hash
 from .decision_center import DecisionCenter
 from .eval_config import layout_costs, partition
@@ -18,16 +18,21 @@ from .runtime import DistributedRuntime, ReroutingTopology, SymmetricTopology
 
 
 def topology(cfg):
-    from .qwen import QwenConfig
+    from .qwen import MistralConfig, QwenConfig
     if cfg["tp"] != 1 or cfg["overlap_grad_reduce"] or not cfg["recompute"]:
         raise ValueError("chain requires TP1, full recompute and no gradient overlap")
     pp, dp = cfg["pp"], cfg["dp"]
     if cfg["gbs"] % dp or cfg["micro_batch_size"] != 1:
         raise ValueError("initial microbatch partition must be symmetric with MBS 1")
-    c = QwenConfig(global_batch_size=cfg["gbs"], cache_digest=cfg["cache_sha256"], chain=True,
-                   **{k: cfg[k] for k in ("vocab_size", "hidden_size", "num_layers", "num_heads",
-                       "ffn", "groups", "kv", "cache", "train_iters", "lr_decay_iters", "eps", "sequence_length",
-                       "micro_batch_size", "seed", "dropout", "recompute", "sample_cycle")})
+    fields = ("vocab_size", "hidden_size", "num_layers", "num_heads", "ffn", "groups", "kv", "cache",
+              "train_iters", "lr_decay_iters", "eps", "sequence_length", "micro_batch_size", "seed",
+              "dropout", "recompute", "sample_cycle")
+    config = QwenConfig
+    if cfg.get("sequence_sha256") == BURST_V4_SHA256:
+        config = MistralConfig
+        fields += ("rope_theta", "qk_layernorm")
+    c = config(global_batch_size=cfg["gbs"], cache_digest=cfg.get("cache_sha256", ""), chain=True,
+               **{k: cfg[k] for k in fields})
     peak, stages = partition(layout_costs(c), pp, cfg["gbs"] // dp, nonempty=True)
     if peak > cfg["budget_gib"] * 2**30:
         raise ValueError(f"initial TP1/PP{pp} estimate {peak/2**30:.3f} GiB exceeds steady budget")
@@ -269,14 +274,15 @@ def measure(rt, cfg, table, profile, cache, stream, hashes):
         emit("runtime", rank=physical(row["worker"]), memory_bytes=row["memory_bytes"],
              pid=row["pid"], device=row["device"])
     initial = []
-    for _ in range(20):
+    initial_steps = cfg.get("initial_steps", 20)
+    for _ in range(initial_steps):
         reply = rt.train_step()
         io.update(write_s=0., flush_s=0.)
         initial.append(emit_commits(rt, reply, None, emit, cfg, hashes))
         flush()
-    emit("chain_t0_verified", steps=20, samples=20*cfg["gbs"])
+    emit("chain_t0_verified", steps=initial_steps, samples=initial_steps*cfg["gbs"])
     reference = statistics.median(initial[3:])
-    print("20 committed batches verified", flush=True)
+    print(f"{initial_steps} committed batches verified", flush=True)
     world = cfg["world_size"]
     alive = set(range(world))
     for draw in cfg["events"]:
@@ -391,7 +397,9 @@ def main():
         expected = load_stream(cfg, cfg["sequence_id"])["events"]
         if cfg["events"] != expected:
             raise ValueError("fixed training events differ from the pinned burst contract")
-        table["fault_stream_version"] = 3
+        table["fault_stream_version"] = 4 if cfg["sequence_sha256"] == BURST_V4_SHA256 else 3
+        if table["fault_stream_version"] == 4:
+            table.update(initial_steps=cfg["initial_steps"], initial_pp=cfg["pp"])
     table.update(initial_layout=layout(initial), planned_faults=len(cfg["events"]), events=[],
                  padded_vocab_size=cfg["vocab_size"], sample_cycle=cfg["sample_cycle"])
     provenance = {k: cfg[k] for k in ("commit", "nodes", "jobid", "image", "sequence_sha256", "cache_sha256")}

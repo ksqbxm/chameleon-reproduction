@@ -18,14 +18,24 @@ sys.path.insert(0, str(REPO / "src"))
 from launch_chain import launch
 
 from chameleon.chain_data import sha, verify_cache
-from chameleon.chain_faults import BURST_SHA256, BURST_V3_SHA256, GROUPS, burst_contract, load_stream, scale_config
+from chameleon.chain_faults import (
+    BURST_SHA256,
+    BURST_V3_SHA256,
+    BURST_V4_SHA256,
+    GROUPS,
+    MISTRAL_MODELS,
+    burst_contract,
+    load_stream,
+    mistral_config,
+    scale_config,
+)
 from chameleon.chain_slurm import select_nodes
 from chameleon.eval_io import read, save
 
 
 def estimated_minutes(name, world, model="14b"):
     if name.startswith("S"):
-        return {"8b": 45, "14b": 60, "32b": 90}[model]
+        return {"8b": 45, "14b": 60, "32b": 90, "m7b": 45, "m12b": 60, "m24b": 90}[model]
     if name in ("smoke", "t0"):
         return 45 if name == "smoke" else 20
     if model != "14b":
@@ -91,7 +101,8 @@ def write_sequence(root, name, cfg):
         save(file, dict(sequence_id=name, world_size=cfg["world_size"], events=events))
     else:
         events = load_stream(cfg, name, destination=file)["events"]
-    cfg.update(sequence_id=name, sequence_sha256=sha(file), events=events, train_iters=20+9*len(events))
+    cfg.update(sequence_id=name, sequence_sha256=sha(file), events=events,
+               train_iters=cfg.get("initial_steps", 20)+9*len(events))
     if cfg["model"] == "32b" and cfg["world_size"] == 256 and (
             name == "A-11" or cfg["sequence_sha256"] == BURST_V3_SHA256):
         # The 256-GPU controller checks ownership on every survivor before installation.
@@ -140,9 +151,12 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("smoke", "t0", "primary", "errorbars"), nargs="?")
     parser.add_argument("--world-size", type=int, choices=GROUPS, help="default 256, omit for smoke")
-    parser.add_argument("--model", choices=("8b", "14b", "32b"), default="14b")
+    parser.add_argument("--model", choices=("8b", "14b", "32b", *MISTRAL_MODELS), default="14b")
     parser.add_argument("--only", help="one stream at the selected world size")
-    parser.add_argument("--burst-v3", action="store_true", help="use the four-size single-event contract with --only S<n>")
+    burst = parser.add_mutually_exclusive_group()
+    burst.add_argument("--burst-v3", action="store_true", help="use the four-size single-event contract with --only S<n>")
+    burst.add_argument("--burst-v4", action="store_true", help="run one Mistral burst with --only S<n>")
+    parser.add_argument("--initial-pp", type=int, help="initial TP1 pipeline size for --burst-v4 (default 32)")
     parser.add_argument("--expect-sha", required=True)
     jobs = parser.add_mutually_exclusive_group(required=True)
     jobs.add_argument("--jobid", help="one existing Slurm allocation")
@@ -167,12 +181,23 @@ def parse_args(argv=None):
     if action == "errorbars" and action not in groups:
         parser.error("errorbars applies only to 256 ranks")
     cases = groups.get(action, (action,))
-    if args.burst_v3 and (action != "primary" or not args.only or not args.only.startswith("S")):
-        parser.error("--burst-v3 requires a single primary burst case")
+    if args.burst_v4 != (args.model in MISTRAL_MODELS):
+        parser.error("--burst-v4 requires --model m7b, m12b or m24b and vice versa")
+    if (args.burst_v3 or args.burst_v4) and (action != "primary" or not args.only or not args.only.startswith("S")):
+        parser.error("--burst-v3/--burst-v4 requires a single primary burst case")
+    if args.burst_v4:
+        if args.initial_pp is None:
+            args.initial_pp = 32
+        try:
+            mistral_config(burst_contract(digest=BURST_V4_SHA256), args.model, world, args.initial_pp)
+        except ValueError as error:
+            parser.error(str(error))
+    elif args.initial_pp is not None:
+        parser.error("--initial-pp requires --burst-v4")
     if args.only is not None:
         eligible = groups.get(action, ()) if args.action else sum(groups.values(), ())
         if action == "primary" and args.only.startswith("S"):
-            digest = BURST_V3_SHA256 if args.burst_v3 else BURST_SHA256
+            digest = BURST_V4_SHA256 if args.burst_v4 else BURST_V3_SHA256 if args.burst_v3 else BURST_SHA256
             eligible = burst_contract(digest=digest)["scales"][str(world)]["cases"]
         if args.only not in eligible:
             parser.error("--only must belong to the selected world size and group")
@@ -189,7 +214,7 @@ def main():
         raise SystemExit("start the runner inside tmux on zz-login02")
     check_checkout(args.expect_sha)
     check_space()
-    cfg = scale_config(read(REPO / "configs/chain_14b.json"), world, model=args.model)
+    cfg = scale_config(read(REPO / "configs/chain_14b.json"), world, model=args.model, initial_pp=args.initial_pp)
     cfg["commit"] = args.expect_sha
     if args.burst_v3:
         cfg["sequence_sha256"] = BURST_V3_SHA256
@@ -204,19 +229,25 @@ def main():
         previous = read(suite / "suite.json")
         if (previous["commit"] != args.expect_sha or previous["world_size"] != world
                 or previous.get("model", "14b") != args.model
+                or previous.get("burst_v4", False) != args.burst_v4 or previous.get("initial_pp") != args.initial_pp
                 or previous.get("burst_v3", False) != args.burst_v3 or not set(cases) <= set(previous["cases"])):
-            raise ValueError("--resume requires the same commit, model, world size, burst contract and original cases")
+            raise ValueError("--resume requires the same commit, model, world size, initial PP, "
+                             "burst contract and original cases")
     else:
         suffix = "" if args.model == "14b" else args.model + "-"
         suite = Path(tempfile.mkdtemp(dir=RUNS, prefix=f"chameleon-chain-w{world}-{suffix}")).resolve()
-        save(suite / "suite.json", dict(commit=args.expect_sha, world_size=world, cases=cases, model=args.model,
-                                       burst_v3=args.burst_v3))
+        metadata = dict(commit=args.expect_sha, world_size=world, cases=cases, model=args.model, burst_v3=args.burst_v3)
+        if args.burst_v4:
+            metadata.update(burst_v4=True, initial_pp=args.initial_pp)
+        save(suite / "suite.json", metadata)
     print("SUITE", suite, flush=True)
     pending = [name for name in cases if not complete(suite, name, args.expect_sha)]
     if not pending:
         print("All selected archives already verified")
         return
     receipt = verify_cache(cfg)
+    if args.burst_v4:
+        cfg.update(cache_sha256=receipt["cache_sha256"], sums_sha256=receipt["sums_sha256"])
     history_path = RUNS / f"chameleon-placement-w{world}.json"
     history = read(history_path) if history_path.exists() else {}
     for i, name in enumerate(pending):

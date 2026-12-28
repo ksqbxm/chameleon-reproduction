@@ -57,6 +57,18 @@ class _Topology:
                                     if module in stage and self.pipeline_ranks[p][s] is not None))
                 for module in (name for stage in self.layouts[0] for name in stage)}
 
+    def validate_staged_parameters(self, staged, dense, required):
+        # module_owners scans the whole target layout. Build it once for this
+        # generation, not once per survivor per parameter and Adam tensor.
+        owners = self.module_owners
+        expected = {rank: set() for rank in dense.values()}
+        for tensor in required:
+            for rank in owners[tensor.module_id]:
+                expected[rank].add(tensor.parameter_name)
+        for row in staged:
+            if set(row["parameter_names"]) != expected[dense[row["worker"].worker_id]]:
+                raise RuntimeError("staged target parameter ownership differs from selected plan")
+
     @property
     def synchronization_rounds(self):
         return synchronization_rounds({module: tuple(self.ranks[rank].worker_id for rank in owners)
@@ -671,7 +683,7 @@ def _runtime_worker(topology, rank, device_kind, backend, dtype_name, store_spec
         owners = topology.module_owners
         rerouting = isinstance(topology, ReroutingTopology)
         pipeline, stage = topology.location(rank)
-        mixed = getattr(topology.config, "family", None) == "qwen3"
+        mixed = getattr(topology.config, "family", None) in ("qwen3", "mistral")
         chain = getattr(topology.config, "chain", False)
         last_commit = None
         recovering = False
@@ -895,7 +907,7 @@ def _runtime_worker(topology, rank, device_kind, backend, dtype_name, store_spec
             _write_reply(connection, directory, rank, "safe", identity, step_id=step_id, **metadata)
     except BaseException as exc:
         try:
-            if getattr(topology.config, "family", None) == "qwen3":
+            if getattr(topology.config, "family", None) in ("qwen3", "mistral"):
                 write_json_atomic(Path(directory).parent / f"error-rank-{rank}.json", dict(rank=rank,device=str(locals().get("device")),type=type(exc).__name__,
                     hbm_oom=isinstance(exc, torch.OutOfMemoryError) and device_kind=="cuda" and "cpu" not in str(exc).lower(),
                     step=locals().get("step_id"), traceback=traceback.format_exc()))
@@ -961,7 +973,8 @@ class DistributedRuntime:
         _finite("timeout_s", timeout_s, positive=True)
         _finite("lr", lr, positive=True)
         _finite("weight_decay", weight_decay)
-        if dtype not in ("float64", "float32") and not (dtype == "bfloat16" and getattr(topology.config, "family", None) == "qwen3"):
+        if dtype not in ("float64", "float32") and not (
+                dtype == "bfloat16" and getattr(topology.config, "family", None) in ("qwen3", "mistral")):
             raise ValueError("runtime dtype must be float64 or float32")
         if behavior not in ("normal", "error", "hang", "calibrate"):
             raise ValueError("invalid runtime test behavior")
@@ -1410,14 +1423,17 @@ class DistributedRuntime:
             staged = self._collect("staged", deadline, ranks=ranks)
             if chain:
                 staged_check = time.monotonic()
+                print(f"recovery generation={new_state.generation} staged={len(staged)} "
+                      f"join_s={joined_s-began:.3f} transfer_and_check_s={validated_s-joined_s:.3f} "
+                      f"stage_s={staged_check-validated_s:.3f}", flush=True)
+            target.validate_staged_parameters(staged, dense, self._required)
             for row in staged:
-                expected = {t.parameter_name for t in self._required
-                            if dense[row["worker"].worker_id] in target.module_owners[t.module_id]}
-                if set(row["parameter_names"]) != expected:
-                    raise RuntimeError("staged target parameter ownership differs from selected plan")
                 if (row["pid"] != self.processes[row["worker"].rank].pid or row["backend"] != self.backend
                         or WorkerIdentity(**row["new_worker"]) != new_workers[dense[row["worker"].worker_id]]):
                     raise RuntimeError("staged training groups have the wrong survivor identity/backend")
+            if chain:
+                print(f"recovery generation={new_state.generation} "
+                      f"staged_validation_s={time.monotonic()-staged_check:.6f}", flush=True)
             self._check_deadline("recovery", deadline)
             if chain:
                 staged_validated = time.monotonic()

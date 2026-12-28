@@ -1,4 +1,4 @@
-"""Qwen3 and Mistral stages with independent query width and deterministic module seeds."""
+"""Qwen3 and dense GPT stages with deterministic module seeds."""
 import hashlib
 import math
 from dataclasses import dataclass, field
@@ -40,10 +40,29 @@ class QwenConfig:
 
 
 @dataclass(frozen=True)
-class MistralConfig(QwenConfig):
-    family: str = field(default="mistral", init=False)
-    rope_theta: float = 1000000.
-    qk_layernorm: bool = False
+class GPTConfig(QwenConfig):
+    family: str = field(default="gpt3", init=False)
+    rope_theta = None
+    qk_layernorm = False
+
+    def __post_init__(self):
+        if (self.groups != self.num_heads or self.num_heads*self.kv != self.hidden_size
+                or self.ffn != 4*self.hidden_size):
+            raise ValueError("dense GPT requires full-width MHA and a 4h FFN")
+
+
+class GPTEmbedding(nn.Embedding):
+    """Keep both learned tables in the first stage's single ownership unit."""
+
+    def __init__(self, c):
+        super().__init__(c.vocab_size, c.hidden_size)
+        self.position_weight = nn.Parameter(torch.empty(c.sequence_length, c.hidden_size))
+        self.dropout = c.dropout
+
+    def forward(self, tokens):
+        positions = torch.arange(tokens.size(-1), device=tokens.device)
+        x = super().forward(tokens) + F.embedding(positions, self.position_weight)
+        return F.dropout(x, self.dropout, self.training)
 
 
 class Attention(nn.Module):
@@ -66,15 +85,19 @@ class Attention(nn.Module):
 
     def core(self, q, k, v):
         n = self.c.num_heads // self.c.groups
-        score = q @ k.repeat_interleave(n, 1).transpose(-1,-2) / math.sqrt(self.c.kv)
+        if n > 1:
+            k, v = k.repeat_interleave(n, 1), v.repeat_interleave(n, 1)
+        score = q @ k.transpose(-1,-2) / math.sqrt(self.c.kv)
         mask = torch.ones(score.shape[-2:], device=q.device, dtype=torch.bool).triu(1)
         probs = score.float().masked_fill(mask, -torch.inf).softmax(-1).to(v.dtype)
-        return F.dropout(probs, self.c.dropout, self.training) @ v.repeat_interleave(n, 1)
+        return F.dropout(probs, self.c.dropout, self.training) @ v
 
     def forward(self, x):
         def heads(linear):
             return linear(x).reshape(*x.shape[:2], -1, self.c.kv).transpose(1, 2)
-        q, k = self.rotate(self.q_norm(heads(self.q))), self.rotate(self.k_norm(heads(self.k)))
+        q, k = self.q_norm(heads(self.q)), self.k_norm(heads(self.k))
+        if self.c.rope_theta is not None:
+            q, k = self.rotate(q), self.rotate(k)
         v = heads(self.v)
         out = self.core(q,k,v)
         return self.o(out.transpose(1, 2).reshape(*x.shape[:2], -1))
@@ -84,10 +107,11 @@ class Block(nn.Module):
     def __init__(self, c):
         super().__init__()
         self.c = c
-        self.input_norm = nn.RMSNorm(c.hidden_size, eps=c.eps)
-        self.post_norm = nn.RMSNorm(c.hidden_size, eps=c.eps)
+        norm = nn.LayerNorm if c.family == "gpt3" else nn.RMSNorm
+        self.input_norm = norm(c.hidden_size, eps=c.eps)
+        self.post_norm = norm(c.hidden_size, eps=c.eps)
         self.attention = Attention(c)
-        self.gate = nn.Linear(c.hidden_size, c.ffn, bias=False)
+        self.gate = None if c.family == "gpt3" else nn.Linear(c.hidden_size, c.ffn, bias=False)
         self.up = nn.Linear(c.hidden_size, c.ffn, bias=False)
         self.down = nn.Linear(c.ffn, c.hidden_size, bias=False)
 
@@ -99,7 +123,8 @@ class Block(nn.Module):
     def _block(self, x):
         x = x + F.dropout(self.attention(self.input_norm(x)), self.c.dropout, self.training)
         h = self.post_norm(x)
-        return x + F.dropout(self.down(F.silu(self.gate(h)) * self.up(h)), self.c.dropout, self.training)
+        ff = F.gelu(self.up(h), approximate="none") if self.gate is None else F.silu(self.gate(h)) * self.up(h)
+        return x + F.dropout(self.down(ff), self.c.dropout, self.training)
 
 
 class QwenStage(nn.Module):
@@ -114,11 +139,12 @@ class QwenStage(nn.Module):
                         self.blocks = nn.ModuleDict()
                     self.blocks[name.split(".")[1]] = Block(c)
                 elif name == "embedding":
-                    self.embedding = nn.Embedding(c.vocab_size, c.hidden_size)
+                    self.embedding = GPTEmbedding(c) if c.family == "gpt3" else nn.Embedding(c.vocab_size, c.hidden_size)
                 elif name == "lm_head":
                     self.lm_head = nn.Linear(c.hidden_size, c.vocab_size, bias=False)
                 elif name == "final_norm":
-                    self.final_norm = nn.RMSNorm(c.hidden_size, eps=c.eps)
+                    norm = nn.LayerNorm if c.family == "gpt3" else nn.RMSNorm
+                    self.final_norm = norm(c.hidden_size, eps=c.eps)
                 else:
                     raise ValueError(name)
         self.to(dtype=dtype)
@@ -129,7 +155,7 @@ class QwenStage(nn.Module):
                 gen = torch.Generator(device=device).manual_seed(seed)
                 with torch.no_grad():
                     if p.ndim == 1:
-                        p.fill_(1)
+                        p.fill_(0 if name.endswith(".bias") else 1)
                     else:
                         std = c.init_std / (math.sqrt(2*c.num_layers) if name.endswith(("attention.o.weight","down.weight")) else 1)
                         initial = torch.empty_like(p, dtype=torch.float32).normal_(0, std, generator=gen)
@@ -139,7 +165,7 @@ class QwenStage(nn.Module):
     def forward(self, x, sample_ids=()):
         for name in self.module_ids:
             module = self.get_submodule(name)
-            if name.startswith("blocks.") and self.config.dropout:
+            if self.config.dropout and (name.startswith("blocks.") or isinstance(module, GPTEmbedding)):
                 devices = [x.device.index] if x.is_cuda else []
                 with torch.random.fork_rng(devices=devices):
                     seed = int.from_bytes(hashlib.sha256(f"{self.config.seed}:{name}:{tuple(sample_ids)}".encode()).digest()[:8], "big")

@@ -7,8 +7,8 @@ from .eval_config import MODELS
 
 BURST_SHA256 = "bf979c56c70a57901f44a4284173369f3a4de90086f9146075d28984e05bfa39"
 BURST_V3_SHA256 = "950458fe107e4dd042fd9561421a8767c1956a66698a703bcddc53f41d5061e4"
-BURST_V4_SHA256 = "40296e4206ee42e3209c67ccff5756e9e9a2b5afc1e6d43e5b55dcbac0a71439"
-MISTRAL_MODELS = ("m7b", "m12b", "m24b")
+BURST_V5_SHA256 = "452b107c9bf618cc8b0589e9a55e56e9694cfde0ade622119433df0f85585bd7"
+GPT_MODELS = ("g6b7", "g13b", "g30b")
 
 # SOFT 5358fc663b423f0dee5a85ab2128abdc1b8bc2c0, experiments/e2e_eval/faults/v2
 MANIFEST_SHA256 = "5dd13dc5708ba05c4221e51b0a39cfe5e45f7c41fea0d6a9dfcf70da9bf2d13f"
@@ -20,7 +20,7 @@ GROUPS = {
 
 
 def burst_contract(destination=None, *, digest=BURST_SHA256):
-    files = {BURST_SHA256: "burst_v2.json", BURST_V3_SHA256: "burst_v3.json", BURST_V4_SHA256: "burst_v4.json"}
+    files = {BURST_SHA256: "burst_v2.json", BURST_V3_SHA256: "burst_v3.json", BURST_V5_SHA256: "burst_v5.json"}
     if digest not in files:
         raise ValueError("unpinned burst contract")
     raw = (Path(__file__).resolve().parents[2] / "contracts" / files[digest]).read_bytes()
@@ -31,32 +31,34 @@ def burst_contract(destination=None, *, digest=BURST_SHA256):
     return json.loads(raw)
 
 
-def mistral_config(contract, model, world_size, pp):
+def gpt_config(contract, model, world_size, pp):
     m = contract["model_specs"][model]
     if m["world_size"] != world_size:
         raise ValueError(f"{model} requires world size {m['world_size']}")
+    if pp is None:
+        pp = world_size // 8
     if not 1 <= pp <= m["layers"] or world_size % pp:
         raise ValueError("initial PP must divide the world size and fit the decoder layers")
     return dict(model=model, num_layers=m["layers"], hidden_size=m["hidden"], ffn=m["ffn"],
                 num_heads=m["heads"], groups=m["groups"], kv=m["kv"], vocab_size=m["padded_vocab_size"],
-                eps=m["eps"], rope_theta=m["rope_theta"], qk_layernorm=m["qk_layernorm"],
+                eps=m["eps"], qk_layernorm=m["qk_layernorm"], architecture=contract["architecture"],
+                tokenizer=contract["tokenizer"], recompute=True,
                 cache=m["cache"], sample_cycle=192000, seed=contract["seed"], sequence_length=contract["seq_length"],
                 micro_batch_size=contract["mbs"], initial_steps=contract["initial_steps"],
-                tp=1, pp=pp, dp=world_size // pp, gbs=4*world_size, dropout=.1, sequence_sha256=BURST_V4_SHA256)
+                tp=1, pp=pp, dp=world_size // pp, gbs=4*world_size, dropout=.1, sequence_sha256=BURST_V5_SHA256)
 
 
 def scale_config(spec, world_size, *, model="14b", initial_pp=None):
     cfg = dict(spec, world_size=world_size)
     cfg.update(cfg.pop("scales")[str(world_size)])
-    if model in MISTRAL_MODELS:
-        pp = 32 if initial_pp is None else initial_pp
-        cfg.update(mistral_config(burst_contract(digest=BURST_V4_SHA256), model, world_size, pp))
+    if model in GPT_MODELS:
+        cfg.update(gpt_config(burst_contract(digest=BURST_V5_SHA256), model, world_size, initial_pp))
         # Pin the model-specific export at login preflight, never reuse the 14B hashes.
         cfg.pop("cache_sha256")
         cfg.pop("sums_sha256")
         return cfg
     if initial_pp is not None:
-        raise ValueError("initial PP override requires a Mistral burst")
+        raise ValueError("initial PP override requires a GPT burst")
     if model != "14b":
         if world_size not in GROUPS or model not in MODELS:
             raise ValueError("the scaled smoke stays on the original 14B preset")
@@ -114,18 +116,18 @@ def load_stream(cfg, name, destination=None):
             raise ValueError("unsupported burst case or model at this scale")
         if any(cfg[k] != scale[k] for k in ("gbs", "mtti_s", "lr_decay_iters")):
             raise ValueError("burst workload differs from the frozen scale")
-        if digest == BURST_V4_SHA256:
+        if digest == BURST_V5_SHA256:
             m = contract["model_specs"][cfg["model"]]
             if (cfg["world_size"] != m["world_size"]
                     or cfg.get("padded_vocab_size", m["padded_vocab_size"]) != m["padded_vocab_size"]):
-                raise ValueError("burst scale or vocabulary differs from the frozen Mistral workload")
+                raise ValueError("burst scale or vocabulary differs from the frozen GPT workload")
             if "num_layers" in cfg:
-                expected = mistral_config(contract, cfg["model"], cfg["world_size"], cfg["pp"])
+                expected = gpt_config(contract, cfg["model"], cfg["world_size"], cfg["pp"])
                 if "train_iters" in cfg:
                     expected["train_iters"] = (contract["initial_steps"] + 1 + contract["aftershock_steps"]
                                                + contract["steady_steps"][1])
                 if any(cfg.get(k) != v for k, v in expected.items()):
-                    raise ValueError("burst model or inputs differ from the frozen Mistral workload")
+                    raise ValueError("burst model or inputs differ from the frozen GPT workload")
         elif "num_layers" in cfg and (
                 tuple(cfg[k] for k in ("num_layers", "hidden_size", "ffn", "num_heads")) != MODELS[cfg["model"]]
                 or (cfg["seed"], cfg["micro_batch_size"], cfg["sequence_length"], cfg["vocab_size"]) !=
@@ -133,8 +135,8 @@ def load_stream(cfg, name, destination=None):
             raise ValueError("burst model or inputs differ from the frozen workload")
         cases = contract["cases"] if digest == BURST_SHA256 else scale["cases"]
         return dict(sequence_id=name, world_size=cfg["world_size"], events=cases[name])
-    if cfg.get("model") in MISTRAL_MODELS:
-        raise ValueError("Mistral requires a v4 burst case")
+    if cfg.get("model") in GPT_MODELS:
+        raise ValueError("GPT requires a v5 burst case")
     root = Path(__file__).resolve().parents[2] / "configs/faults/v2"
     manifest = (root / "SHA256SUMS").read_bytes()
     if hashlib.sha256(manifest).hexdigest() != MANIFEST_SHA256:

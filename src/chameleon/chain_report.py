@@ -7,7 +7,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from .chain_data import digest, sha, verify_batch
-from .chain_faults import BURST_V4_SHA256, MISTRAL_MODELS, burst_contract, load_stream, resolve_event
+from .chain_faults import BURST_V5_SHA256, GPT_MODELS, burst_contract, load_stream, resolve_event
 from .eval_io import read, save
 
 PHASES = ("detect_s", "abort_s", "decide_s", "world_rebuild_s", "group_build_s",
@@ -170,22 +170,22 @@ def _measure(root, report, table):
     clock = min(plans[-1]["active_ranks"]) if soft_smoke else 0
     draws = None
     initial_steps = T0
-    if report["model"] in MISTRAL_MODELS or report.get("fault_stream_version") == 4:
-        _check(report["sequence_sha256"] == BURST_V4_SHA256 and report.get("fault_stream_version") == 4,
-               "expected the pinned v4 contract")
-        contract = burst_contract(digest=BURST_V4_SHA256)
+    if report["model"] in GPT_MODELS or report.get("fault_stream_version") == 5:
+        _check(report["sequence_sha256"] == BURST_V5_SHA256 and report.get("fault_stream_version") == 5,
+               "expected the pinned v5 contract")
+        contract = burst_contract(digest=BURST_V5_SHA256)
         initial_steps = contract["initial_steps"]
         pp = table["initial_pp"]
         _check(table["initial_steps"] == initial_steps
                and layers == contract["model_specs"][report["model"]]["layers"]
                and all(len(r["stages"]) == pp and r["num_microbatches"] == 4*pp
                        and all(s["tp_size"] == 1 for s in r["stages"])
-                       for r in initial["replicas"]), "wrong v4 initial layout or step count")
+                       for r in initial["replicas"]), "wrong v5 initial layout or step count")
         report.update(initial_steps=initial_steps, initial_pp=pp)
     if not soft_smoke and report["sequence_sha256"]:
         path = root / "sequence.json"
         _check(sha(path) == report["sequence_sha256"], "wrong frozen sequence digest")
-        if report.get("fault_stream_version") in (3, 4):
+        if report.get("fault_stream_version") in (3, 5):
             _check(table["sequence_id"].startswith("S"), "wrong burst case")
             sequence = load_stream(report, table["sequence_id"])
         else:
@@ -247,7 +247,7 @@ def _measure(root, report, table):
                         windows=_windows(durations, gbs), peak=_peaks(commits, 1, initial_steps+1))
     report["t0"][f"steps_2_{initial_steps}_s"] = durations[1:]
     reference = report["t0"]["windows"]["from_4"]["median_s"]
-    if report.get("fault_stream_version") == 4:
+    if report.get("fault_stream_version") == 5:
         report["Q0"] = gbs / reference
     for k, plan in enumerate(plans, 1):
         report["failed_fault_index"] = k
@@ -276,7 +276,7 @@ def _measure(root, report, table):
         _check(active <= alive and clock in active and sorted(active) == sorted(plan["active_ranks"])
                and sorted(alive-active) == sorted(plan["idle_ranks"]), f"bad rank assignment at fault {k}")
         window = collect(end, layout, slots, True, routed)
-        if report.get("fault_stream_version") == 4:
+        if report.get("fault_stream_version") == 5:
             _check(phases.keys() == signals.keys() and phases[k]["iteration"] == start,
                    "recovery step differs from injection step")
         spans = {p: phases[k][p] for p in PHASES}
@@ -386,7 +386,7 @@ def reduce_run(root, table, provenance=None, failure=None):
                                        mid_collective_kill=False,
                                        synthetic=table["model"] == "synthetic"),
                   status="ok", failed_fault_index=None, errors=[], steps=[], faults=[])
-    if table.get("fault_stream_version") in (3, 4):
+    if table.get("fault_stream_version") in (3, 5):
         report["fault_stream_version"] = table["fault_stream_version"]
     save(root / "measurements/decision_table.json", table)
     causes = [str(failure)] if failure else []

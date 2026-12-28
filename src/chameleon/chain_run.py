@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 from .chain_data import verify_arrays, verify_batch
-from .chain_faults import BURST_V4_SHA256, load_stream, resolve_event
+from .chain_faults import BURST_V5_SHA256, load_stream, resolve_event
 from .contracts import ClusterState, FailureEvent, WorkerIdentity, stable_hash
 from .decision_center import DecisionCenter
 from .eval_config import layout_costs, partition
@@ -18,7 +18,7 @@ from .runtime import DistributedRuntime, ReroutingTopology, SymmetricTopology
 
 
 def topology(cfg):
-    from .qwen import MistralConfig, QwenConfig
+    from .qwen import GPTConfig, QwenConfig
     if cfg["tp"] != 1 or cfg["overlap_grad_reduce"] or not cfg["recompute"]:
         raise ValueError("chain requires TP1, full recompute and no gradient overlap")
     pp, dp = cfg["pp"], cfg["dp"]
@@ -27,10 +27,7 @@ def topology(cfg):
     fields = ("vocab_size", "hidden_size", "num_layers", "num_heads", "ffn", "groups", "kv", "cache",
               "train_iters", "lr_decay_iters", "eps", "sequence_length", "micro_batch_size", "seed",
               "dropout", "recompute", "sample_cycle")
-    config = QwenConfig
-    if cfg.get("sequence_sha256") == BURST_V4_SHA256:
-        config = MistralConfig
-        fields += ("rope_theta", "qk_layernorm")
+    config = GPTConfig if cfg.get("sequence_sha256") == BURST_V5_SHA256 else QwenConfig
     c = config(global_batch_size=cfg["gbs"], cache_digest=cfg.get("cache_sha256", ""), chain=True,
                **{k: cfg[k] for k in fields})
     peak, stages = partition(layout_costs(c), pp, cfg["gbs"] // dp, nonempty=True)
@@ -397,8 +394,8 @@ def main():
         expected = load_stream(cfg, cfg["sequence_id"])["events"]
         if cfg["events"] != expected:
             raise ValueError("fixed training events differ from the pinned burst contract")
-        table["fault_stream_version"] = 4 if cfg["sequence_sha256"] == BURST_V4_SHA256 else 3
-        if table["fault_stream_version"] == 4:
+        table["fault_stream_version"] = 5 if cfg["sequence_sha256"] == BURST_V5_SHA256 else 3
+        if table["fault_stream_version"] == 5:
             table.update(initial_steps=cfg["initial_steps"], initial_pp=cfg["pp"])
     table.update(initial_layout=layout(initial), planned_faults=len(cfg["events"]), events=[],
                  padded_vocab_size=cfg["vocab_size"], sample_cycle=cfg["sample_cycle"])

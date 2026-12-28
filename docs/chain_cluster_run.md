@@ -122,20 +122,22 @@ sha256sum -c *.tar.gz.sha256
 - `worker_max_s` 给出跨卡单项最大值，便于识别 rank 0 本地无分配、其他卡有分配的情况。它与 `harness_s` 都不参与再次加总。
 - 原有 `phases` 为包含子阶段的旧计时。`R_wall_s` 仍从故障信号计至恢复提交，`wall_minus_phase_sum_s` 和 `unattributed_s` 仍按原有阶段计算。对账只加总 `commit_breakdown_s`，不从既有指标扣除 harness。
 
-## 8. Mistral 单次故障实验 v4
+## 8. GPT 单次故障实验 v5
 
-每次选择一个模型和一个 `--only` 用例，沿用上文的提交、作业和归档校验。每个用例从头训练。启动器从 `contracts/burst_v4.json` 读取对应模型的缓存目录，核验 `SHA256SUMS`、模型名、词表和样本元数据，将本次缓存摘要写入配置。
+每次选择一个模型和一个 `--only` 用例，沿用上文的提交、作业和归档校验。每个用例从头训练。启动器从 `contracts/burst_v5.json` 读取对应模型的缓存目录，核验 `SHA256SUMS`、模型名、词表和样本元数据，将本次缓存摘要写入配置。
 
 | 模型 | 卡数 | GBS | 可选用例 |
 |---|---:|---:|---|
-| `m7b` | 64 | 256 | S1、S2、S4、S8 |
-| `m12b` | 128 | 512 | S1、S4、S8、S16 |
-| `m24b` | 256 | 1024 | S1、S8、S16、S32 |
+| `g6b7` | 64 | 256 | S1、S2、S4、S8 |
+| `g13b` | 128 | 512 | S1、S4、S8、S16 |
+| `g30b` | 256 | 1024 | S1、S8、S16、S32 |
 
 ```bash
-python3 -B scripts/chain_run.py primary --world-size 64 --model m7b --burst-v4 --only S2 --initial-pp 32 --jobid J1 --expect-sha FULL_SHA
+python3 -B scripts/chain_run.py primary --world-size 64 --model g6b7 --burst-v5 --only S2 --initial-pp 8 --jobid J1 --expect-sha FULL_SHA
 ```
 
-固定 TP1，`--initial-pp` 默认为 32，须整除卡数且不超过层数。初始布局仍须通过原有显存预算检查。每副本微批数为初始 PP 的 4 倍。续跑时需保持初始 PP 一致。
+三个模型均使用 MHA、全维度 LayerNorm（含偏置）、4 倍宽度的 GELU 前馈层和可学习绝对位置嵌入。词表为 51200，输入与输出权重独立，线性层无偏置。使用全层重计算和 0.1 的 dropout。
+
+固定 TP1。`--initial-pp` 在 64、128、256 卡上分别默认为 8、16、32，须整除卡数且不超过层数。初始布局仍须通过原有显存预算检查。每副本微批数为初始 PP 的 4 倍。续跑时需保持初始 PP 一致。
 
 健康训练提交 6 步。第 4–6 步提交间隔的中位数用于计算 `Q0` 和故障注入偏移。第 7 步同时注入指定物理卡故障，恢复后重放该步样本。第 8–9 步计为余波。稳态从第 10 步开始，取首个 CV 不超过 3% 的 3–6 步窗口，最晚在第 15 步结束。若仍超限，报告标记 `high_cv`。

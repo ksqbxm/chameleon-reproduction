@@ -113,7 +113,7 @@ def rebuild_stage(structure, modules, old_model, old_optimizer, target_tensors, 
     import torch
     from .model import PipelineStage
 
-    mixed = getattr(old_model.config, "family", None) in ("qwen3", "mistral")
+    mixed = getattr(old_model.config, "family", None) in ("qwen3", "gpt3")
     if mixed:
         from .qwen import QwenStage
         model = QwenStage(old_model.config, modules, "meta", torch.bfloat16)

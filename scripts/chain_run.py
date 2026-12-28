@@ -21,12 +21,12 @@ from chameleon.chain_data import sha, verify_cache
 from chameleon.chain_faults import (
     BURST_SHA256,
     BURST_V3_SHA256,
-    BURST_V4_SHA256,
+    BURST_V5_SHA256,
+    GPT_MODELS,
     GROUPS,
-    MISTRAL_MODELS,
     burst_contract,
+    gpt_config,
     load_stream,
-    mistral_config,
     scale_config,
 )
 from chameleon.chain_slurm import select_nodes
@@ -35,7 +35,7 @@ from chameleon.eval_io import read, save
 
 def estimated_minutes(name, world, model="14b"):
     if name.startswith("S"):
-        return {"8b": 45, "14b": 60, "32b": 90, "m7b": 45, "m12b": 60, "m24b": 90}[model]
+        return {"8b": 45, "14b": 60, "32b": 90, "g6b7": 45, "g13b": 60, "g30b": 90}[model]
     if name in ("smoke", "t0"):
         return 45 if name == "smoke" else 20
     if model != "14b":
@@ -151,12 +151,12 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("smoke", "t0", "primary", "errorbars"), nargs="?")
     parser.add_argument("--world-size", type=int, choices=GROUPS, help="default 256, omit for smoke")
-    parser.add_argument("--model", choices=("8b", "14b", "32b", *MISTRAL_MODELS), default="14b")
+    parser.add_argument("--model", choices=("8b", "14b", "32b", *GPT_MODELS), default="14b")
     parser.add_argument("--only", help="one stream at the selected world size")
     burst = parser.add_mutually_exclusive_group()
     burst.add_argument("--burst-v3", action="store_true", help="use the four-size single-event contract with --only S<n>")
-    burst.add_argument("--burst-v4", action="store_true", help="run one Mistral burst with --only S<n>")
-    parser.add_argument("--initial-pp", type=int, help="initial TP1 pipeline size for --burst-v4 (default 32)")
+    burst.add_argument("--burst-v5", action="store_true", help="run one GPT burst with --only S<n>")
+    parser.add_argument("--initial-pp", type=int, help="initial TP1 pipeline size for --burst-v5 (default world/8)")
     parser.add_argument("--expect-sha", required=True)
     jobs = parser.add_mutually_exclusive_group(required=True)
     jobs.add_argument("--jobid", help="one existing Slurm allocation")
@@ -181,23 +181,22 @@ def parse_args(argv=None):
     if action == "errorbars" and action not in groups:
         parser.error("errorbars applies only to 256 ranks")
     cases = groups.get(action, (action,))
-    if args.burst_v4 != (args.model in MISTRAL_MODELS):
-        parser.error("--burst-v4 requires --model m7b, m12b or m24b and vice versa")
-    if (args.burst_v3 or args.burst_v4) and (action != "primary" or not args.only or not args.only.startswith("S")):
-        parser.error("--burst-v3/--burst-v4 requires a single primary burst case")
-    if args.burst_v4:
-        if args.initial_pp is None:
-            args.initial_pp = 32
+    if args.burst_v5 != (args.model in GPT_MODELS):
+        parser.error("--burst-v5 requires --model g6b7, g13b or g30b and vice versa")
+    if (args.burst_v3 or args.burst_v5) and (action != "primary" or not args.only or not args.only.startswith("S")):
+        parser.error("--burst-v3/--burst-v5 requires a single primary burst case")
+    if args.burst_v5:
         try:
-            mistral_config(burst_contract(digest=BURST_V4_SHA256), args.model, world, args.initial_pp)
+            cfg = gpt_config(burst_contract(digest=BURST_V5_SHA256), args.model, world, args.initial_pp)
+            args.initial_pp = cfg["pp"]
         except ValueError as error:
             parser.error(str(error))
     elif args.initial_pp is not None:
-        parser.error("--initial-pp requires --burst-v4")
+        parser.error("--initial-pp requires --burst-v5")
     if args.only is not None:
         eligible = groups.get(action, ()) if args.action else sum(groups.values(), ())
         if action == "primary" and args.only.startswith("S"):
-            digest = BURST_V4_SHA256 if args.burst_v4 else BURST_V3_SHA256 if args.burst_v3 else BURST_SHA256
+            digest = BURST_V5_SHA256 if args.burst_v5 else BURST_V3_SHA256 if args.burst_v3 else BURST_SHA256
             eligible = burst_contract(digest=digest)["scales"][str(world)]["cases"]
         if args.only not in eligible:
             parser.error("--only must belong to the selected world size and group")
@@ -229,7 +228,7 @@ def main():
         previous = read(suite / "suite.json")
         if (previous["commit"] != args.expect_sha or previous["world_size"] != world
                 or previous.get("model", "14b") != args.model
-                or previous.get("burst_v4", False) != args.burst_v4 or previous.get("initial_pp") != args.initial_pp
+                or previous.get("burst_v5", False) != args.burst_v5 or previous.get("initial_pp") != args.initial_pp
                 or previous.get("burst_v3", False) != args.burst_v3 or not set(cases) <= set(previous["cases"])):
             raise ValueError("--resume requires the same commit, model, world size, initial PP, "
                              "burst contract and original cases")
@@ -237,8 +236,8 @@ def main():
         suffix = "" if args.model == "14b" else args.model + "-"
         suite = Path(tempfile.mkdtemp(dir=RUNS, prefix=f"chameleon-chain-w{world}-{suffix}")).resolve()
         metadata = dict(commit=args.expect_sha, world_size=world, cases=cases, model=args.model, burst_v3=args.burst_v3)
-        if args.burst_v4:
-            metadata.update(burst_v4=True, initial_pp=args.initial_pp)
+        if args.burst_v5:
+            metadata.update(burst_v5=True, initial_pp=args.initial_pp)
         save(suite / "suite.json", metadata)
     print("SUITE", suite, flush=True)
     pending = [name for name in cases if not complete(suite, name, args.expect_sha)]
@@ -246,7 +245,7 @@ def main():
         print("All selected archives already verified")
         return
     receipt = verify_cache(cfg)
-    if args.burst_v4:
+    if args.burst_v5:
         cfg.update(cache_sha256=receipt["cache_sha256"], sums_sha256=receipt["sums_sha256"])
     history_path = RUNS / f"chameleon-placement-w{world}.json"
     history = read(history_path) if history_path.exists() else {}

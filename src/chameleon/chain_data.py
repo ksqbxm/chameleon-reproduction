@@ -3,7 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from .chain_faults import BURST_V4_SHA256
+from .chain_faults import BURST_V5_SHA256
 
 
 def sha(path):
@@ -31,14 +31,14 @@ def verify_cache(cfg):
     if errors:
         raise ValueError("\n".join(errors))
     manifest = root / "SHA256SUMS"
-    v4 = cfg.get("sequence_sha256") == BURST_V4_SHA256
+    v5 = cfg.get("sequence_sha256") == BURST_V5_SHA256
     sums_sha256 = sha(manifest)
-    if (not v4 or "sums_sha256" in cfg) and sums_sha256 != cfg["sums_sha256"]:
+    if (not v5 or "sums_sha256" in cfg) and sums_sha256 != cfg["sums_sha256"]:
         raise ValueError(f"unexpected checksum manifest: {manifest}")
     lines = manifest.read_text().splitlines()
     sums = {name: value for value, name in (line.split() for line in lines)}
     if (len(lines) != len(names) or set(sums) != names
-            or (not v4 or "cache_sha256" in cfg) and sums["cache.json"] != cfg["cache_sha256"]):
+            or (not v5 or "cache_sha256" in cfg) and sums["cache.json"] != cfg["cache_sha256"]):
         raise ValueError("incorrect shared cache manifest or cache.json identity")
     for name in sorted(names):
         if sha(root / name) != sums[name]:
@@ -46,9 +46,14 @@ def verify_cache(cfg):
     if errors:
         raise ValueError("\n".join(errors))
     meta = json.loads((root / "cache.json").read_bytes())
-    source = cfg["model"] if v4 else "14b"
+    source = cfg["model"] if v5 else "14b"
     expected = dict(model_name=source, seed=cfg["seed"], gbs=128,
                     padded_vocab_size=cfg["vocab_size"], split="98,1,1")
+    if v5:
+        expected.update(tokenizer="NullTokenizer", data_path=cfg["cache"])
+        inputs = meta.get("evidence_identity", {}).get("input_sha256", {})
+        if len(inputs.get("tokenizer.json", "")) != 64:
+            raise ValueError("missing tokenizer digest in shared sample contract")
     if (any(meta["reference_contract"].get(k) != v for k, v in expected.items())
             or meta["count"] != cfg["sample_cycle"] or meta["seq"] != cfg["sequence_length"]
             or len(meta["batch_sha256"]) * 128 != meta["count"]
@@ -71,9 +76,14 @@ def verify_arrays(cfg):
             raise ValueError(f"invalid shared sample array {name}")
         if name == "sample_ids" and not np.array_equal(a, np.arange(n)):
             raise ValueError("invalid sample ID order")
-        if cfg.get("sequence_sha256") == BURST_V4_SHA256 and name in ("tokens", "labels"):
+        if cfg.get("sequence_sha256") == BURST_V5_SHA256 and name in ("tokens", "labels"):
             if a.min() < 0 or a.max() >= cfg["vocab_size"]:
                 raise ValueError(f"{name} outside the model vocabulary")
+        if cfg.get("sequence_sha256") == BURST_V5_SHA256 and name == "position_ids":
+            # The model constructs these positions locally on the embedding stage.
+            positions = np.arange(cfg["sequence_length"])
+            if any(not (a[i:i+128] == positions).all() for i in range(0, n, 128)):
+                raise ValueError("learned absolute positions require contiguous position IDs")
 
 
 def verify_batch(batch, step, gbs, hashes):

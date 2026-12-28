@@ -40,11 +40,11 @@ def adamw_inventory(model, optimizer, *, committed_global_step: int) -> tuple[St
     import torch
     from .model import parameter_inventory
 
-    mixed = getattr(getattr(model, "config", None), "family", None) in ("qwen3", "mistral")
+    mixed = getattr(getattr(model, "config", None), "family", None) in ("qwen3", "gpt3")
     if mixed:
         from .mixed_precision import MasterAdam
         if not isinstance(optimizer, MasterAdam):
-            raise ValueError("Qwen3 and Mistral require FP32 master optimizer")
+            raise ValueError("Qwen3 and GPT require FP32 master optimizer")
     if not mixed and (not isinstance(optimizer, torch.optim.AdamW)
             or any(group["amsgrad"] for group in optimizer.param_groups)):
         raise ValueError("state inventory requires standard AdamW with amsgrad=False")

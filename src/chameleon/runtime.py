@@ -683,7 +683,7 @@ def _runtime_worker(topology, rank, device_kind, backend, dtype_name, store_spec
         owners = topology.module_owners
         rerouting = isinstance(topology, ReroutingTopology)
         pipeline, stage = topology.location(rank)
-        mixed = getattr(topology.config, "family", None) in ("qwen3", "mistral")
+        mixed = getattr(topology.config, "family", None) in ("qwen3", "gpt3")
         chain = getattr(topology.config, "chain", False)
         last_commit = None
         recovering = False
@@ -907,7 +907,7 @@ def _runtime_worker(topology, rank, device_kind, backend, dtype_name, store_spec
             _write_reply(connection, directory, rank, "safe", identity, step_id=step_id, **metadata)
     except BaseException as exc:
         try:
-            if getattr(topology.config, "family", None) in ("qwen3", "mistral"):
+            if getattr(topology.config, "family", None) in ("qwen3", "gpt3"):
                 write_json_atomic(Path(directory).parent / f"error-rank-{rank}.json", dict(rank=rank,device=str(locals().get("device")),type=type(exc).__name__,
                     hbm_oom=isinstance(exc, torch.OutOfMemoryError) and device_kind=="cuda" and "cpu" not in str(exc).lower(),
                     step=locals().get("step_id"), traceback=traceback.format_exc()))
@@ -974,7 +974,7 @@ class DistributedRuntime:
         _finite("lr", lr, positive=True)
         _finite("weight_decay", weight_decay)
         if dtype not in ("float64", "float32") and not (
-                dtype == "bfloat16" and getattr(topology.config, "family", None) in ("qwen3", "mistral")):
+                dtype == "bfloat16" and getattr(topology.config, "family", None) in ("qwen3", "gpt3")):
             raise ValueError("runtime dtype must be float64 or float32")
         if behavior not in ("normal", "error", "hang", "calibrate"):
             raise ValueError("invalid runtime test behavior")

@@ -397,7 +397,7 @@ class Planner:
 
     def best_dynamic_plan(self, state: ClusterState) -> DynamicPlan:
         """Minimize estimated post-recovery step time; break exact ties by plan ID."""
-        if getattr(self.config, "family", None) in ("qwen3", "mistral"):
+        if getattr(self.config, "family", None) in ("qwen3", "gpt3"):
             return self.paper_best(state)
         best, rejected, reasons = None, None, set()
         for plan in self.candidates(state):
